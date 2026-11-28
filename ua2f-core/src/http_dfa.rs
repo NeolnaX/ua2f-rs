@@ -1,0 +1,825 @@
+use memchr::memchr;
+use smallvec::SmallVec;
+
+/// Known HTTP/1.x request method prefixes (including trailing space).
+const HTTP_METHODS: &[&[u8]] = &[
+    b"GET ",
+    b"POST ",
+    b"HEAD ",
+    b"PUT ",
+    b"DELETE ",
+    b"OPTIONS ",
+    b"PATCH ",
+    b"CONNECT ",
+    b"TRACE ",
+    b"PROPFIND ",
+    b"MKCOL ",
+    b"COPY ",
+    b"MOVE ",
+    b"LOCK ",
+    b"UNLOCK ",
+];
+
+const USER_AGENT_NAME: &[u8] = b"user-agent";
+const CONNECTION_NAME: &[u8] = b"connection";
+const CONTENT_LENGTH_NAME: &[u8] = b"content-length";
+const TRANSFER_ENCODING_NAME: &[u8] = b"transfer-encoding";
+
+/// A byte span inside the current TCP payload belonging to a `User-Agent` header value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UaSpan {
+    /// Byte offset inside the current TCP payload slice.
+    pub offset: usize,
+    /// Number of bytes to overwrite in-place.
+    pub len: usize,
+    /// Starting byte offset into the replacement template (supports cross-segment UA values).
+    pub repl_offset: usize,
+}
+
+/// Classification / offload verdict produced after feeding a TCP payload to `HttpStreamDfa`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlowVerdict {
+    /// Still buffering/parsing an incomplete HTTP method prefix.
+    NeedMore,
+    /// Confirmed non-HTTP traffic -> mark 43 (`NotHttp`) for immediate flowtable offload.
+    NotHttp,
+    /// HTTP stream that must remain on CPU path -> mark 44 (`HttpKeepAlive`).
+    HttpKeepAlive,
+    /// HTTP request finished (`\r\n\r\n` + any request body) with `Connection: close` (or HTTP/1.0)
+    /// -> mark 45 (`HttpCloseOffload`) so return traffic enters flowtable offload.
+    HttpCloseOffload,
+}
+
+/// Fast zero-allocation check: could `data` be the beginning of an HTTP request method?
+pub fn looks_like_http_start(data: &[u8]) -> bool {
+    if data.is_empty() {
+        return true;
+    }
+    for &m in HTTP_METHODS {
+        let cmp_len = data.len().min(m.len());
+        if &data[..cmp_len] == &m[..cmp_len] {
+            return true;
+        }
+    }
+    false
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum State {
+    /// Matching initial HTTP method prefix across potentially split bytes.
+    MethodPrefix,
+    /// Inside request line after method space; tracking last bytes for `HTTP/1.0`.
+    RequestLine,
+    /// Expecting `\n` after `\r` on request line.
+    RequestLineLf,
+    /// Start of a header line (checking for `\r` / `\n` indicating end of headers, or header name).
+    HeaderStart,
+    /// Reading header name up to `:`.
+    HeaderName,
+    /// Inside `User-Agent:` skipping leading OWS (` ` or `\t`).
+    UaSkipOws,
+    /// Inside `User-Agent:` value bytes (recording `UaSpan`s for in-place overwrite).
+    UaValue,
+    /// Inside `Connection:` value, scanning for `close` / `keep-alive` tokens.
+    ConnValue,
+    /// Inside `Content-Length:` value, parsing decimal byte count.
+    ContentLenValue,
+    /// Inside `Transfer-Encoding:` value, scanning for `chunked`.
+    TransferEncValue,
+    /// Skipping value of any other header up to `\r` or `\n`.
+    OtherValue,
+    /// Expecting `\n` after `\r` at end of header line.
+    HeaderValueLf,
+    /// Expecting `\n` after blank-line `\r` (end of headers).
+    HeadersEndLf,
+    /// Skipping fixed-length HTTP request body (`Content-Length`) before next Keep-Alive request.
+    BodyFixed,
+    /// Skipping chunked request body: reading hex chunk size line.
+    ChunkSize,
+    /// Expecting `\n` after `\r` on chunk size line.
+    ChunkSizeLf,
+    /// Skipping `chunk_rem` bytes of chunk data.
+    ChunkData,
+    /// Expecting `\r\n` after chunk data.
+    ChunkDataCr,
+    ChunkDataLf,
+    /// Skipping optional trailers after final `0\r\n` chunk.
+    ChunkTrailerStart,
+    ChunkTrailerLine,
+    ChunkTrailerLf,
+    ChunkEndLf,
+    /// Terminal non-HTTP state.
+    NotHttp,
+    /// Terminal close-offload state.
+    ClosedOffload,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeaderKind {
+    UserAgent,
+    Connection,
+    ContentLength,
+    TransferEncoding,
+    Other,
+}
+
+/// Pure-Rust streaming HTTP/1.x DFA that detects & locates `User-Agent` spans across arbitrary
+/// TCP segment boundaries, handles Keep-Alive multi-request streams, and identifies `Connection: close`.
+#[derive(Debug, Clone)]
+pub struct HttpStreamDfa {
+    state: State,
+    /// Method prefix buffer (max HTTP method with space is 9 bytes: `PROPFIND `).
+    method_buf: [u8; 10],
+    method_len: u8,
+    /// Sliding tail of request line (last 8 bytes) to detect `HTTP/1.0`.
+    req_tail: [u8; 8],
+    req_tail_len: u8,
+    /// Header name accumulator (lowercase ASCII, up to 20 bytes; longer names -> Other).
+    hdr_name: [u8; 20],
+    hdr_name_len: u8,
+    hdr_name_overflow: bool,
+    /// Current token buffer for `Connection:` / `Transfer-Encoding:` value parsing.
+    tok_buf: [u8; 16],
+    tok_len: u8,
+    /// Replacement offset within the current `User-Agent` value (supports cross-segment UA values).
+    ua_repl_offset: usize,
+    /// Per-request connection semantics.
+    is_http_1_0: bool,
+    saw_conn_close: bool,
+    saw_conn_keepalive: bool,
+    is_chunked: bool,
+    content_length: u64,
+    body_remaining: u64,
+    chunk_size_acc: u64,
+    chunk_size_has_digit: bool,
+    chunk_rem: u64,
+    /// Confirmed HTTP at least once on this connection.
+    confirmed_http: bool,
+    /// Optional TCP sequence tracker to ignore duplicate retransmissions.
+    pub next_seq: Option<u32>,
+}
+
+impl Default for HttpStreamDfa {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HttpStreamDfa {
+    pub fn new() -> Self {
+        Self {
+            state: State::MethodPrefix,
+            method_buf: [0; 10],
+            method_len: 0,
+            req_tail: [0; 8],
+            req_tail_len: 0,
+            hdr_name: [0; 20],
+            hdr_name_len: 0,
+            hdr_name_overflow: false,
+            tok_buf: [0; 16],
+            tok_len: 0,
+            ua_repl_offset: 0,
+            is_http_1_0: false,
+            saw_conn_close: false,
+            saw_conn_keepalive: false,
+            is_chunked: false,
+            content_length: 0,
+            body_remaining: 0,
+            chunk_size_acc: 0,
+            chunk_size_has_digit: false,
+            chunk_rem: 0,
+            confirmed_http: false,
+            next_seq: None,
+        }
+    }
+
+    fn reset_for_next_request(&mut self) {
+        self.state = State::MethodPrefix;
+        self.method_len = 0;
+        self.req_tail_len = 0;
+        self.hdr_name_len = 0;
+        self.hdr_name_overflow = false;
+        self.tok_len = 0;
+        self.ua_repl_offset = 0;
+        self.is_http_1_0 = false;
+        self.saw_conn_close = false;
+        self.saw_conn_keepalive = false;
+        self.is_chunked = false;
+        self.content_length = 0;
+        self.body_remaining = 0;
+        self.chunk_size_acc = 0;
+        self.chunk_size_has_digit = false;
+        self.chunk_rem = 0;
+    }
+
+    fn push_req_tail(&mut self, b: u8) {
+        if (self.req_tail_len as usize) < self.req_tail.len() {
+            self.req_tail[self.req_tail_len as usize] = b;
+            self.req_tail_len += 1;
+        } else {
+            self.req_tail.copy_within(1.., 0);
+            self.req_tail[7] = b;
+        }
+    }
+
+    fn finish_request_line(&mut self) {
+        if self.req_tail_len == 8 && &self.req_tail == b"HTTP/1.0" {
+            self.is_http_1_0 = true;
+        }
+    }
+
+    fn classify_header(&self) -> HeaderKind {
+        if self.hdr_name_overflow {
+            return HeaderKind::Other;
+        }
+        let name = &self.hdr_name[..self.hdr_name_len as usize];
+        if name == USER_AGENT_NAME {
+            HeaderKind::UserAgent
+        } else if name == CONNECTION_NAME {
+            HeaderKind::Connection
+        } else if name == CONTENT_LENGTH_NAME {
+            HeaderKind::ContentLength
+        } else if name == TRANSFER_ENCODING_NAME {
+            HeaderKind::TransferEncoding
+        } else {
+            HeaderKind::Other
+        }
+    }
+
+    fn flush_conn_token(&mut self) {
+        let tok = &self.tok_buf[..self.tok_len as usize];
+        if tok == b"close" {
+            self.saw_conn_close = true;
+        } else if tok == b"keep-alive" {
+            self.saw_conn_keepalive = true;
+        }
+        self.tok_len = 0;
+    }
+
+    fn flush_te_token(&mut self) {
+        let tok = &self.tok_buf[..self.tok_len as usize];
+        if tok == b"chunked" {
+            self.is_chunked = true;
+        }
+        self.tok_len = 0;
+    }
+
+    fn should_close_offload(&self) -> bool {
+        self.saw_conn_close || (self.is_http_1_0 && !self.saw_conn_keepalive)
+    }
+
+    fn finish_headers(&mut self) {
+        if self.is_chunked {
+            self.chunk_size_acc = 0;
+            self.chunk_size_has_digit = false;
+            self.state = State::ChunkSize;
+        } else if self.content_length > 0 {
+            self.body_remaining = self.content_length;
+            self.state = State::BodyFixed;
+        } else if self.should_close_offload() {
+            self.state = State::ClosedOffload;
+        } else {
+            self.reset_for_next_request();
+        }
+    }
+
+    fn finish_body(&mut self) {
+        if self.should_close_offload() {
+            self.state = State::ClosedOffload;
+        } else {
+            self.reset_for_next_request();
+        }
+    }
+
+    /// Feeds one TCP payload chunk into the streaming DFA.
+    /// Appends any `User-Agent` value spans within `data` into `spans` and returns the flow verdict.
+    pub fn feed(&mut self, data: &[u8], spans: &mut SmallVec<[UaSpan; 8]>) -> FlowVerdict {
+        spans.clear();
+        if matches!(self.state, State::NotHttp) {
+            return FlowVerdict::NotHttp;
+        }
+        if matches!(self.state, State::ClosedOffload) {
+            return FlowVerdict::HttpCloseOffload;
+        }
+
+        let mut i = 0usize;
+        let len = data.len();
+
+        while i < len {
+            match self.state {
+                State::NotHttp => return FlowVerdict::NotHttp,
+                State::ClosedOffload => return FlowVerdict::HttpCloseOffload,
+
+                State::MethodPrefix => {
+                    let b = data[i];
+                    i += 1;
+                    if (self.method_len as usize) < self.method_buf.len() {
+                        self.method_buf[self.method_len as usize] = b;
+                        self.method_len += 1;
+                    } else {
+                        if !self.confirmed_http {
+                            self.state = State::NotHttp;
+                            return FlowVerdict::NotHttp;
+                        }
+                        // After a confirmed HTTP request on keep-alive, tolerate unexpected bytes.
+                        self.state = State::RequestLine;
+                        continue;
+                    }
+
+                    let cur = &self.method_buf[..self.method_len as usize];
+                    let mut exact = false;
+                    let mut prefix = false;
+                    for &m in HTTP_METHODS {
+                        if cur == m {
+                            exact = true;
+                            break;
+                        }
+                        if cur.len() < m.len() && &m[..cur.len()] == cur {
+                            prefix = true;
+                        }
+                    }
+
+                    if exact {
+                        self.confirmed_http = true;
+                        self.req_tail_len = 0;
+                        self.state = State::RequestLine;
+                    } else if !prefix {
+                        if !self.confirmed_http {
+                            self.state = State::NotHttp;
+                            return FlowVerdict::NotHttp;
+                        }
+                        // Non-HTTP upgrade (e.g., WebSocket after HTTP/1.1) on an already-confirmed stream:
+                        // keep it out of NotHttp unless we want; safe to stay KeepAlive.
+                        return FlowVerdict::HttpKeepAlive;
+                    }
+                }
+
+                State::RequestLine => {
+                    if let Some(pos) = memchr(b'\n', &data[i..]) {
+                        let end = i + pos;
+                        let line_end = if end > i && data[end - 1] == b'\r' {
+                            end - 1
+                        } else {
+                            end
+                        };
+                        // Feed up to last 8 bytes before CR/LF into req_tail.
+                        let start = line_end.saturating_sub(8).max(i);
+                        for &b in &data[start..line_end] {
+                            self.push_req_tail(b);
+                        }
+                        self.finish_request_line();
+                        self.state = State::HeaderStart;
+                        i = end + 1;
+                    } else {
+                        let b_end = if data[len - 1] == b'\r' { len - 1 } else { len };
+                        let start = b_end.saturating_sub(8).max(i);
+                        for &b in &data[start..b_end] {
+                            self.push_req_tail(b);
+                        }
+                        if b_end < len {
+                            self.finish_request_line();
+                            self.state = State::RequestLineLf;
+                        }
+                        i = len;
+                    }
+                }
+
+                State::RequestLineLf => {
+                    if data[i] == b'\n' {
+                        i += 1;
+                    }
+                    self.state = State::HeaderStart;
+                }
+
+                State::HeaderStart => {
+                    let b = data[i];
+                    if b == b'\r' {
+                        i += 1;
+                        self.state = State::HeadersEndLf;
+                    } else if b == b'\n' {
+                        i += 1;
+                        self.finish_headers();
+                    } else {
+                        self.hdr_name_len = 0;
+                        self.hdr_name_overflow = false;
+                        self.state = State::HeaderName;
+                    }
+                }
+
+                State::HeadersEndLf => {
+                    if data[i] == b'\n' {
+                        i += 1;
+                    }
+                    self.finish_headers();
+                }
+
+                State::HeaderName => {
+                    let b = data[i];
+                    i += 1;
+                    if b == b':' {
+                        match self.classify_header() {
+                            HeaderKind::UserAgent => {
+                                self.ua_repl_offset = 0;
+                                self.state = State::UaSkipOws;
+                            }
+                            HeaderKind::Connection => {
+                                self.tok_len = 0;
+                                self.state = State::ConnValue;
+                            }
+                            HeaderKind::ContentLength => {
+                                self.content_length = 0;
+                                self.state = State::ContentLenValue;
+                            }
+                            HeaderKind::TransferEncoding => {
+                                self.tok_len = 0;
+                                self.state = State::TransferEncValue;
+                            }
+                            HeaderKind::Other => {
+                                self.state = State::OtherValue;
+                            }
+                        }
+                    } else if b == b'\r' {
+                        self.state = State::HeaderValueLf;
+                    } else if b == b'\n' {
+                        self.state = State::HeaderStart;
+                    } else if !self.hdr_name_overflow {
+                        if (self.hdr_name_len as usize) < self.hdr_name.len() {
+                            self.hdr_name[self.hdr_name_len as usize] = b.to_ascii_lowercase();
+                            self.hdr_name_len += 1;
+                        } else {
+                            self.hdr_name_overflow = true;
+                        }
+                    }
+                }
+
+                State::UaSkipOws => {
+                    let b = data[i];
+                    if b == b' ' || b == b'\t' {
+                        i += 1;
+                    } else if b == b'\r' {
+                        i += 1;
+                        self.state = State::HeaderValueLf;
+                    } else if b == b'\n' {
+                        i += 1;
+                        self.state = State::HeaderStart;
+                    } else {
+                        self.state = State::UaValue;
+                    }
+                }
+
+                State::UaValue => {
+                    let span_start = i;
+                    let mut end = i;
+                    let mut ended_cr = false;
+                    let mut ended_lf = false;
+                    while end < len {
+                        let b = data[end];
+                        if b == b'\r' {
+                            ended_cr = true;
+                            break;
+                        } else if b == b'\n' {
+                            ended_lf = true;
+                            break;
+                        }
+                        end += 1;
+                    }
+                    let span_len = end - span_start;
+                    if span_len > 0 {
+                        spans.push(UaSpan {
+                            offset: span_start,
+                            len: span_len,
+                            repl_offset: self.ua_repl_offset,
+                        });
+                        self.ua_repl_offset += span_len;
+                    }
+                    if ended_cr {
+                        i = end + 1;
+                        self.state = State::HeaderValueLf;
+                    } else if ended_lf {
+                        i = end + 1;
+                        self.state = State::HeaderStart;
+                    } else {
+                        i = len;
+                    }
+                }
+
+                State::ConnValue => {
+                    let b = data[i];
+                    i += 1;
+                    if b == b'\r' {
+                        self.flush_conn_token();
+                        self.state = State::HeaderValueLf;
+                    } else if b == b'\n' {
+                        self.flush_conn_token();
+                        self.state = State::HeaderStart;
+                    } else if b == b',' || b == b' ' || b == b'\t' {
+                        self.flush_conn_token();
+                    } else if (self.tok_len as usize) < self.tok_buf.len() {
+                        self.tok_buf[self.tok_len as usize] = b.to_ascii_lowercase();
+                        self.tok_len += 1;
+                    }
+                }
+
+                State::ContentLenValue => {
+                    let b = data[i];
+                    i += 1;
+                    if b == b'\r' {
+                        self.state = State::HeaderValueLf;
+                    } else if b == b'\n' {
+                        self.state = State::HeaderStart;
+                    } else if b.is_ascii_digit() {
+                        self.content_length = self
+                            .content_length
+                            .saturating_mul(10)
+                            .saturating_add((b - b'0') as u64);
+                    }
+                }
+
+                State::TransferEncValue => {
+                    let b = data[i];
+                    i += 1;
+                    if b == b'\r' {
+                        self.flush_te_token();
+                        self.state = State::HeaderValueLf;
+                    } else if b == b'\n' {
+                        self.flush_te_token();
+                        self.state = State::HeaderStart;
+                    } else if b == b',' || b == b' ' || b == b'\t' {
+                        self.flush_te_token();
+                    } else if (self.tok_len as usize) < self.tok_buf.len() {
+                        self.tok_buf[self.tok_len as usize] = b.to_ascii_lowercase();
+                        self.tok_len += 1;
+                    }
+                }
+
+                State::OtherValue => {
+                    if let Some(pos) = memchr(b'\n', &data[i..]) {
+                        i += pos + 1;
+                        self.state = State::HeaderStart;
+                    } else if data[len - 1] == b'\r' {
+                        i = len;
+                        self.state = State::HeaderValueLf;
+                    } else {
+                        i = len;
+                    }
+                }
+
+                State::HeaderValueLf => {
+                    if data[i] == b'\n' {
+                        i += 1;
+                    }
+                    self.state = State::HeaderStart;
+                }
+
+                State::BodyFixed => {
+                    let avail = (len - i) as u64;
+                    if avail >= self.body_remaining {
+                        i += self.body_remaining as usize;
+                        self.body_remaining = 0;
+                        self.finish_body();
+                    } else {
+                        self.body_remaining -= avail;
+                        i = len;
+                    }
+                }
+
+                State::ChunkSize => {
+                    let b = data[i];
+                    i += 1;
+                    if b == b'\r' {
+                        self.state = State::ChunkSizeLf;
+                    } else if b == b'\n' {
+                        self.enter_chunk_body();
+                    } else if let Some(d) = hex_val(b) {
+                        self.chunk_size_has_digit = true;
+                        self.chunk_size_acc = self
+                            .chunk_size_acc
+                            .saturating_mul(16)
+                            .saturating_add(d as u64);
+                    }
+                }
+
+                State::ChunkSizeLf => {
+                    if data[i] == b'\n' {
+                        i += 1;
+                    }
+                    self.enter_chunk_body();
+                }
+
+                State::ChunkData => {
+                    let avail = (len - i) as u64;
+                    if avail >= self.chunk_rem {
+                        i += self.chunk_rem as usize;
+                        self.chunk_rem = 0;
+                        self.state = State::ChunkDataCr;
+                    } else {
+                        self.chunk_rem -= avail;
+                        i = len;
+                    }
+                }
+
+                State::ChunkDataCr => {
+                    let b = data[i];
+                    i += 1;
+                    if b == b'\r' {
+                        self.state = State::ChunkDataLf;
+                    } else {
+                        self.chunk_size_acc = 0;
+                        self.chunk_size_has_digit = false;
+                        self.state = State::ChunkSize;
+                    }
+                }
+
+                State::ChunkDataLf => {
+                    if data[i] == b'\n' {
+                        i += 1;
+                    }
+                    self.chunk_size_acc = 0;
+                    self.chunk_size_has_digit = false;
+                    self.state = State::ChunkSize;
+                }
+
+                State::ChunkTrailerStart => {
+                    let b = data[i];
+                    if b == b'\r' {
+                        i += 1;
+                        self.state = State::ChunkEndLf;
+                    } else if b == b'\n' {
+                        i += 1;
+                        self.finish_body();
+                    } else {
+                        self.state = State::ChunkTrailerLine;
+                    }
+                }
+
+                State::ChunkTrailerLine => {
+                    if let Some(pos) = memchr(b'\n', &data[i..]) {
+                        i += pos + 1;
+                        self.state = State::ChunkTrailerStart;
+                    } else if data[len - 1] == b'\r' {
+                        i = len;
+                        self.state = State::ChunkTrailerLf;
+                    } else {
+                        i = len;
+                    }
+                }
+
+                State::ChunkTrailerLf => {
+                    if data[i] == b'\n' {
+                        i += 1;
+                    }
+                    self.state = State::ChunkTrailerStart;
+                }
+
+                State::ChunkEndLf => {
+                    if data[i] == b'\n' {
+                        i += 1;
+                    }
+                    self.finish_body();
+                }
+            }
+        }
+
+        match self.state {
+            State::NotHttp => FlowVerdict::NotHttp,
+            State::ClosedOffload => FlowVerdict::HttpCloseOffload,
+            _ if self.confirmed_http => FlowVerdict::HttpKeepAlive,
+            _ => FlowVerdict::NeedMore,
+        }
+    }
+
+    fn enter_chunk_body(&mut self) {
+        if self.chunk_size_has_digit && self.chunk_size_acc == 0 {
+            self.state = State::ChunkTrailerStart;
+        } else {
+            self.chunk_rem = self.chunk_size_acc;
+            self.state = State::ChunkData;
+        }
+    }
+}
+
+#[inline]
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Fills `dst` with replacement bytes from `template` starting at `repl_offset`.
+/// If `template` is empty, fills with `'F'` (classic UA2F behavior).
+/// If `template` is non-empty, copies from `template` and right-pads with ASCII space `' '`.
+pub fn fill_ua_replacement(dst: &mut [u8], template: &[u8], repl_offset: usize) {
+    if template.is_empty() {
+        dst.fill(b'F');
+        return;
+    }
+    for (idx, slot) in dst.iter_mut().enumerate() {
+        let pos = repl_offset + idx;
+        *slot = if pos < template.len() {
+            template[pos]
+        } else {
+            b' '
+        };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn apply_spans(buf: &mut [u8], spans: &[UaSpan], template: &[u8]) {
+        for s in spans {
+            fill_ua_replacement(&mut buf[s.offset..s.offset + s.len], template, s.repl_offset);
+        }
+    }
+
+    #[test]
+    fn tc01_single_packet_http_keepalive() {
+        let mut dfa = HttpStreamDfa::new();
+        let mut spans = SmallVec::new();
+        let mut pkt = b"GET / HTTP/1.1\r\nHost: 10.10.2.2\r\nUser-Agent: Mozilla/5.0 TestAgent\r\n\r\n".to_vec();
+        let verdict = dfa.feed(&pkt, &mut spans);
+        assert_eq!(verdict, FlowVerdict::HttpKeepAlive);
+        assert_eq!(spans.len(), 1);
+        apply_spans(&mut pkt, &spans, b"");
+        assert!(pkt.windows(21).any(|w| w == b"FFFFFFFFFFFFFFFFFFFFF"));
+        assert!(!pkt.windows(7).any(|w| w == b"Mozilla"));
+    }
+
+    #[test]
+    fn tc02_keepalive_multiple_requests() {
+        let mut dfa = HttpStreamDfa::new();
+        let mut spans = SmallVec::new();
+        for i in 0..10 {
+            let mut req = format!(
+                "GET /req/{i} HTTP/1.1\r\nHost: 10.10.2.2\r\nUser-Agent: AgentNumber-{i:02}\r\n\r\n"
+            )
+            .into_bytes();
+            let verdict = dfa.feed(&req, &mut spans);
+            assert_eq!(verdict, FlowVerdict::HttpKeepAlive);
+            assert_eq!(spans.len(), 1);
+            apply_spans(&mut req, &spans, b"");
+            assert!(String::from_utf8_lossy(&req).contains("User-Agent: FFFFFFFFFFFFFF\r\n"));
+        }
+    }
+
+    #[test]
+    fn tc03_split_user_agent_across_segments() {
+        let mut dfa = HttpStreamDfa::new();
+        let mut spans = SmallVec::new();
+        let p1 = b"GET / HTTP/1.1\r\nHost: 10.10.2.2\r\nUser-Ag".to_vec();
+        let mut p2 = b"ent: SecretUA/1.0\r\n\r\n".to_vec();
+
+        assert_eq!(dfa.feed(&p1, &mut spans), FlowVerdict::HttpKeepAlive);
+        assert!(spans.is_empty());
+
+        assert_eq!(dfa.feed(&p2, &mut spans), FlowVerdict::HttpKeepAlive);
+        assert_eq!(spans.len(), 1);
+        apply_spans(&mut p2, &spans, b"");
+        assert_eq!(&p2, b"ent: FFFFFFFFFFFF\r\n\r\n");
+
+        // Also verify 1-byte-at-a-time split across the UA value with a custom template.
+        let mut dfa2 = HttpStreamDfa::new();
+        let raw = b"POST /a HTTP/1.1\r\nContent-Length: 4\r\nuSeR-aGeNt: SecretUA/1.0\r\nConnection: close\r\n\r\nbody";
+        let mut out = Vec::new();
+        let mut last_verdict = FlowVerdict::NeedMore;
+        for &b in raw {
+            let mut chunk = [b];
+            last_verdict = dfa2.feed(&chunk, &mut spans);
+            apply_spans(&mut chunk, &spans, b"Custom");
+            out.push(chunk[0]);
+        }
+        assert_eq!(last_verdict, FlowVerdict::HttpCloseOffload);
+        assert_eq!(
+            out,
+            b"POST /a HTTP/1.1\r\nContent-Length: 4\r\nuSeR-aGeNt: Custom      \r\nConnection: close\r\n\r\nbody"
+        );
+    }
+
+    #[test]
+    fn tc04_non_http_detected_immediately() {
+        let mut dfa = HttpStreamDfa::new();
+        let mut spans = SmallVec::new();
+        let tls_client_hello = [0x16u8, 0x03, 0x01, 0x02, 0x00, 0x01, 0x00];
+        assert_eq!(dfa.feed(&tls_client_hello, &mut spans), FlowVerdict::NotHttp);
+        assert!(spans.is_empty());
+    }
+
+    #[test]
+    fn tc05_connection_close_and_http_1_0_offload() {
+        let mut dfa = HttpStreamDfa::new();
+        let mut spans = SmallVec::new();
+        let mut req = b"GET /100m.bin HTTP/1.1\r\nHost: 10.10.2.2\r\nUser-Agent: curl/8.5.0\r\nConnection: close\r\n\r\n".to_vec();
+        assert_eq!(dfa.feed(&req, &mut spans), FlowVerdict::HttpCloseOffload);
+        assert_eq!(spans.len(), 1);
+        apply_spans(&mut req, &spans, b"");
+        assert!(String::from_utf8_lossy(&req).contains("User-Agent: FFFFFFFFFF\r\n"));
+
+        let mut dfa10 = HttpStreamDfa::new();
+        let req10 = b"GET /old HTTP/1.0\r\nUser-Agent: OldClient\r\n\r\n";
+        assert_eq!(dfa10.feed(req10, &mut spans), FlowVerdict::HttpCloseOffload);
+    }
+}

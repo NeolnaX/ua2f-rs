@@ -1,0 +1,16 @@
+# Rust / Cargo build artifacts (workspace + excluded ua2f-ebpf crate)
+target/
+
+# Runtime / test / packet capture artifacts
+*.log
+*.pcap
+*.pcapng
+perf.data*
+
+# Editor & OS metadata
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.swo
+*~

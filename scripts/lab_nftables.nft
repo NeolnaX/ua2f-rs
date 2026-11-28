@@ -1,0 +1,43 @@
+flush ruleset
+
+table inet ua2f_lab {
+  flowtable ft {
+    hook ingress priority 0;
+    devices = { lan0, wan0 };
+    # 物理路由器（如 MediaTek PPE）部署时取消下一行注释：
+    # flags offload;
+    counter;
+  }
+
+  chain forward {
+    type filter hook forward priority filter; policy accept;
+
+    # 1. 无需检测的协议与端口（UDP/QUIC、TLS 443、SSH 22）直接入流表卸载
+    meta l4proto udp ct state established flow add @ft counter
+    tcp dport { 22, 443 } ct state established flow add @ft counter
+
+    # 2. 经 ua2f-rs 判定为非 HTTP(43) 或单次连接已改写(45) 的流，延迟下发流表
+    meta l4proto tcp ct state established ct mark { 43, 45 } flow add @ft counter
+  }
+
+  chain postrouting_mangle {
+    type filter hook postrouting priority mangle - 5; policy accept;
+
+    # eBPF TC 快路径已完成单包原地改写时，直接同步 ct mark 并跳过 NFQUEUE
+    meta l4proto tcp ct direction original meta mark 0x2002c ct mark set 44 meta mark set 0 counter return
+    meta l4proto tcp ct direction original meta mark 0x2002d ct mark set 45 meta mark set 0 counter return
+    meta l4proto tcp ct direction original meta mark 0x2002e meta mark set 0 counter return
+
+    # 已标记安全流与免检端口直接放行，不再进入 NFQUEUE
+    meta l4proto tcp ct direction original ct mark { 43, 45 } return
+    tcp dport { 22, 443 } return
+
+    # 仅未分类(0)与 HTTP 长连接(44)的原始方向 TCP 包送入 Rust NFQUEUE 多队列
+    meta l4proto tcp ct direction original counter queue num 10010-10013 bypass
+  }
+
+  chain postrouting_nat {
+    type nat hook postrouting priority srcnat; policy accept;
+    oifname "wan0" masquerade
+  }
+}

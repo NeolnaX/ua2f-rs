@@ -1,0 +1,22 @@
+[package]
+name = "ua2f-ebpf"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+aya-ebpf = "0.1"
+ua2f-common = { path = "../ua2f-common" }
+
+[[bin]]
+name = "ua2f-ebpf"
+path = "src/main.rs"
+
+[profile.dev]
+panic = "abort"
+opt-level = 3
+
+[profile.release]
+lto = true
+panic = "abort"
+codegen-units = 1
+opt-level = 3

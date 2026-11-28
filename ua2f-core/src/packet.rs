@@ -1,0 +1,146 @@
+use ua2f_common::FlowKey;
+
+pub const TCP_FIN: u8 = 0x01;
+pub const TCP_RST: u8 = 0x04;
+
+#[derive(Debug, Clone, Copy)]
+pub struct TcpPacketInfo {
+    pub dst_key: FlowKey,
+    pub tcp_offset: usize,
+    pub payload_offset: usize,
+    pub payload_len: usize,
+    pub seq: u32,
+    pub tcp_flags: u8,
+}
+
+/// Parses a raw IPv4 or IPv6 packet from NFQUEUE (`NFQA_PAYLOAD`) and locates the TCP header & payload.
+pub fn parse_tcp_packet(buf: &[u8]) -> Option<TcpPacketInfo> {
+    if buf.is_empty() {
+        return None;
+    }
+    let version = buf[0] >> 4;
+    match version {
+        4 => parse_ipv4_tcp(buf),
+        6 => parse_ipv6_tcp(buf),
+        _ => None,
+    }
+}
+
+fn parse_ipv4_tcp(buf: &[u8]) -> Option<TcpPacketInfo> {
+    if buf.len() < 20 {
+        return None;
+    }
+    let ihl = ((buf[0] & 0x0f) as usize) * 4;
+    if ihl < 20 || buf.len() < ihl {
+        return None;
+    }
+    if buf[9] != 6 {
+        // Not IPPROTO_TCP
+        return None;
+    }
+    let total_len = u16::from_be_bytes([buf[2], buf[3]]) as usize;
+    let ip_end = if total_len >= ihl && total_len <= buf.len() {
+        total_len
+    } else {
+        buf.len()
+    };
+
+    let tcp_offset = ihl;
+    if ip_end < tcp_offset + 20 {
+        return None;
+    }
+    let data_offset = ((buf[tcp_offset + 12] >> 4) as usize) * 4;
+    if data_offset < 20 || ip_end < tcp_offset + data_offset {
+        return None;
+    }
+
+    let dst_ip = [buf[16], buf[17], buf[18], buf[19]];
+    let dst_port = u16::from_be_bytes([buf[tcp_offset + 2], buf[tcp_offset + 3]]);
+    let seq = u32::from_be_bytes([
+        buf[tcp_offset + 4],
+        buf[tcp_offset + 5],
+        buf[tcp_offset + 6],
+        buf[tcp_offset + 7],
+    ]);
+    let tcp_flags = buf[tcp_offset + 13];
+    let payload_offset = tcp_offset + data_offset;
+    let payload_len = ip_end - payload_offset;
+
+    Some(TcpPacketInfo {
+        dst_key: FlowKey::ipv4(dst_ip, dst_port),
+        tcp_offset,
+        payload_offset,
+        payload_len,
+        seq,
+        tcp_flags,
+    })
+}
+
+fn parse_ipv6_tcp(buf: &[u8]) -> Option<TcpPacketInfo> {
+    if buf.len() < 40 {
+        return None;
+    }
+    let payload_length = u16::from_be_bytes([buf[4], buf[5]]) as usize;
+    let ip_end = (40 + payload_length).min(buf.len());
+    let mut next_hdr = buf[6];
+    let mut offset = 40usize;
+
+    // Walk common IPv6 extension headers (bounded to 8 iterations).
+    for _ in 0..8 {
+        match next_hdr {
+            6 => break, // IPPROTO_TCP
+            0 | 43 | 60 => {
+                // Hop-by-Hop, Routing, Destination Options
+                if ip_end < offset + 2 {
+                    return None;
+                }
+                next_hdr = buf[offset];
+                let ext_len = (buf[offset + 1] as usize + 1) * 8;
+                offset += ext_len;
+                if offset > ip_end {
+                    return None;
+                }
+            }
+            44 => {
+                // Fragment header (8 bytes)
+                if ip_end < offset + 8 {
+                    return None;
+                }
+                next_hdr = buf[offset];
+                offset += 8;
+            }
+            _ => return None,
+        }
+    }
+    if next_hdr != 6 || ip_end < offset + 20 {
+        return None;
+    }
+
+    let tcp_offset = offset;
+    let data_offset = ((buf[tcp_offset + 12] >> 4) as usize) * 4;
+    if data_offset < 20 || ip_end < tcp_offset + data_offset {
+        return None;
+    }
+
+    let mut dst_ip = [0u8; 16];
+    dst_ip.copy_from_slice(&buf[24..40]);
+    let dst_port = u16::from_be_bytes([buf[tcp_offset + 2], buf[tcp_offset + 3]]);
+    let seq = u32::from_be_bytes([
+        buf[tcp_offset + 4],
+        buf[tcp_offset + 5],
+        buf[tcp_offset + 6],
+        buf[tcp_offset + 7],
+    ]);
+    let tcp_flags = buf[tcp_offset + 13];
+    let payload_offset = tcp_offset + data_offset;
+    let payload_len = ip_end - payload_offset;
+
+    Some(TcpPacketInfo {
+        dst_key: FlowKey::ipv6(dst_ip, dst_port),
+        tcp_offset,
+        payload_offset,
+        payload_len,
+        seq,
+        tcp_flags,
+    })
+}
