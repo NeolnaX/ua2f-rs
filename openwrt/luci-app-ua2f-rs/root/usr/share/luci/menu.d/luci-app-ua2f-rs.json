@@ -1,0 +1,14 @@
+{
+	"admin/services/ua2f_rs": {
+		"title": "UA2F-RS",
+		"order": 65,
+		"action": {
+			"type": "view",
+			"path": "ua2f_rs"
+		},
+		"depends": {
+			"acl": [ "luci-app-ua2f-rs" ],
+			"uci": { "ua2f_rs": true }
+		}
+	}
+}

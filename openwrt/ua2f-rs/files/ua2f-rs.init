@@ -1,0 +1,296 @@
+#!/bin/sh /etc/rc.common
+# OpenWrt procd init script for ua2f-rs (UCI + fw4 Connmark-gated Flowtable + eBPF TC)
+
+START=95
+STOP=10
+USE_PROCD=1
+EXTRA_COMMANDS="reload_fw"
+EXTRA_HELP="	reload_fw	Re-apply nftables and fw4 flowtable rules without restarting daemon"
+
+PROG=/usr/bin/ua2f-core
+EBPF_OBJ=/usr/lib/ua2f-rs/ua2f-ebpf
+RUNTIME_NFT=/var/run/ua2f-rs.nft
+FW4_PATCHED_FLAG=/var/run/ua2f-rs.fw4_patched
+
+discover_flow_devices() {
+	local lan_if="$1"
+	local devs=""
+	local d wan_dev
+
+	# 1. Physical slave ports of LAN bridge (DSA lan1..lanN or ethX)
+	if [ -d "/sys/class/net/${lan_if}/brif" ]; then
+		for d in "/sys/class/net/${lan_if}/brif/"*; do
+			[ -e "$d" ] || continue
+			d="${d##*/}"
+			case "$d" in
+				lo|wlan*|ap*|phy*|mon*|tun*|tap*|wg*|tailscale*|docker*|veth*) continue ;;
+			esac
+			devs="$devs $d"
+		done
+	elif [ -d "/sys/class/net/${lan_if}" ]; then
+		devs="$devs $lan_if"
+	fi
+
+	# 2. Default route / WAN physical device
+	wan_dev="$(ip -4 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')"
+	case "$wan_dev" in
+		""|lo|tun*|tap*|wg*|tailscale*) ;;
+		pppoe-*)
+			# Resolve underlying L2 ethernet interface if possible, else keep pppoe device
+			local lower
+			for lower in "/sys/class/net/${wan_dev}/lower_"*; do
+				[ -e "$lower" ] || continue
+				wan_dev="${lower##*/lower_}"
+				break
+			done
+			devs="$devs $wan_dev"
+			;;
+		*)
+			devs="$devs $wan_dev"
+			;;
+	esac
+
+	# Deduplicate and format as comma-separated list for nftables
+	printf '%s\n' "$devs" | tr ' ,' '\n\n' | awk 'NF && !seen[$0]++ { out = (out ? out ", " $0 : $0) } END { print out }'
+}
+
+patch_fw4_flowtable() {
+	local bypass_443="$1"
+	rm -f "$FW4_PATCHED_FLAG"
+
+	nft list flowtable inet fw4 ft >/dev/null 2>&1 || return 1
+
+	# Remove existing ua2f-rs rules in inet fw4 forward (if reloading)
+	local handles h
+	handles="$(nft -a list chain inet fw4 forward 2>/dev/null | awk '/ua2f-rs-ft/ {print $NF}')"
+	for h in $handles; do
+		nft delete rule inet fw4 forward handle "$h" 2>/dev/null || true
+	done
+
+	# Find fw4's default unconditional `flow add @ft` / `flow offload @ft` rule
+	local fw4_handle
+	fw4_handle="$(nft -a list chain inet fw4 forward 2>/dev/null | awk '/flow (add|offload) @ft/ && !/ua2f-rs-ft/ {print $NF; exit}')"
+	if [ -n "$fw4_handle" ]; then
+		nft delete rule inet fw4 forward handle "$fw4_handle" 2>/dev/null || true
+	fi
+
+	# Insert Connmark-gated offload rules at the top of inet fw4 forward using fw4's own @ft
+	nft insert rule inet fw4 forward meta l4proto tcp ct state established ct mark '{ 43, 45 }' flow add @ft counter comment '"!ua2f-rs-ft: offload inspected non-HTTP and close flows"' 2>/dev/null || return 1
+	if [ "$bypass_443" = "1" ]; then
+		nft insert rule inet fw4 forward tcp dport 443 ct state established flow add @ft counter comment '"!ua2f-rs-ft: offload HTTPS"' 2>/dev/null || true
+	fi
+	nft insert rule inet fw4 forward meta l4proto udp ct state established flow add @ft counter comment '"!ua2f-rs-ft: offload UDP"' 2>/dev/null || true
+
+	touch "$FW4_PATCHED_FLAG"
+	return 0
+}
+
+cleanup_firewall() {
+	nft delete table inet ua2f_rs 2>/dev/null || true
+	rm -f "$RUNTIME_NFT"
+
+	if [ -f "$FW4_PATCHED_FLAG" ]; then
+		rm -f "$FW4_PATCHED_FLAG"
+		if nft list table inet fw4 >/dev/null 2>&1; then
+			local handles h
+			handles="$(nft -a list chain inet fw4 forward 2>/dev/null | awk '/ua2f-rs-ft/ {print $NF}')"
+			for h in $handles; do
+				nft delete rule inet fw4 forward handle "$h" 2>/dev/null || true
+			done
+			fw4 reload >/dev/null 2>&1 || /etc/init.d/firewall reload >/dev/null 2>&1 || true
+		fi
+	fi
+}
+
+setup_firewall() {
+	local q_start="$1"
+	local q_end="$2"
+	local bypass_443="$3"
+	local bypass_intranet="$4"
+	local flow_offload="$5"
+	local flow_devices="$6"
+	local lan_iface="$7"
+
+	nft delete table inet ua2f_rs 2>/dev/null || true
+
+	local use_own_ft=0
+	local want_hw_flag=0
+
+	case "$flow_offload" in
+		auto)
+			if ! patch_fw4_flowtable "$bypass_443"; then
+				use_own_ft=1
+				want_hw_flag=1
+			fi
+			;;
+		hardware)
+			if ! patch_fw4_flowtable "$bypass_443"; then
+				use_own_ft=1
+				want_hw_flag=1
+			fi
+			;;
+		software)
+			use_own_ft=1
+			want_hw_flag=0
+			;;
+		none|0|off)
+			use_own_ft=0
+			;;
+	esac
+
+	local dev_csv=""
+	if [ "$use_own_ft" -eq 1 ]; then
+		if [ -n "$flow_devices" ]; then
+			dev_csv="$(printf '%s\n' "$flow_devices" | tr ' ,' '\n\n' | awk 'NF && !seen[$0]++ { out = (out ? out ", " $0 : $0) } END { print out }')"
+		else
+			dev_csv="$(discover_flow_devices "$lan_iface")"
+		fi
+		[ -z "$dev_csv" ] && use_own_ft=0
+	fi
+
+	local q_spec="$q_start"
+	[ "$q_end" -gt "$q_start" ] && q_spec="${q_start}-${q_end}"
+
+	{
+		echo "table inet ua2f_rs {"
+		if [ "$use_own_ft" -eq 1 ]; then
+			echo "  flowtable ft {"
+			echo "    hook ingress priority 0;"
+			echo "    devices = { ${dev_csv} };"
+			[ "$want_hw_flag" -eq 1 ] && echo "    flags offload;"
+			echo "    counter;"
+			echo "  }"
+			echo ""
+			echo "  chain forward {"
+			echo "    type filter hook forward priority filter - 5; policy accept;"
+			echo "    meta l4proto udp ct state established flow add @ft counter"
+			[ "$bypass_443" = "1" ] && echo "    tcp dport 443 ct state established flow add @ft counter"
+			echo "    meta l4proto tcp ct state established ct mark { 43, 45 } flow add @ft counter"
+			echo "  }"
+			echo ""
+		fi
+
+		echo "  chain postrouting_mangle {"
+		echo "    type filter hook postrouting priority mangle - 5; policy accept;"
+		echo ""
+		echo "    # Sync ct mark for packets rewritten in-kernel by ua2f-ebpf TC fast-path"
+		echo "    meta l4proto tcp ct direction original meta mark 0x2002c ct mark set 44 meta mark set 0 counter return"
+		echo "    meta l4proto tcp ct direction original meta mark 0x2002d ct mark set 45 meta mark set 0 counter return"
+		echo "    meta l4proto tcp ct direction original meta mark 0x2002e meta mark set 0 counter return"
+		echo ""
+		echo "    # Bypass local/TUN proxy/private/offloaded/exempt TCP traffic"
+		echo "    oifname { \"lo\", \"${lan_iface}\", \"singtun*\", \"tun*\", \"utun*\", \"Meta\" } return"
+		echo "    meta l4proto tcp ct direction original ct mark { 43, 45 } return"
+		echo "    tcp dport 22 return"
+		[ "$bypass_443" = "1" ] && echo "    tcp dport 443 return"
+		if [ "$bypass_intranet" = "1" ]; then
+			echo "    ip daddr { 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16 } return"
+			echo "    ip6 daddr { ::1/128, fc00::/7, fe80::/10 } return"
+		fi
+		echo ""
+		echo "    # Dispatch Unclassified(0) & HttpKeepAlive(44) original-direction TCP packets to ua2f-core"
+		echo "    meta l4proto tcp ct direction original counter queue num ${q_spec} bypass"
+		echo "  }"
+		echo "}"
+	} > "$RUNTIME_NFT"
+
+	if ! nft -f "$RUNTIME_NFT" 2>/dev/null; then
+		# Graceful fallback from hardware PPE offload to software flowtable
+		sed 's/flags offload;/# flags offload;/' "$RUNTIME_NFT" | nft -f - 2>/dev/null || true
+	fi
+}
+
+start_service() {
+	config_load ua2f_rs
+
+	local enabled custom_ua queues queue_start lan_iface ebpf_enabled ebpf_dir
+	local handle_fw bypass_443 bypass_intranet flow_offload flow_devices verbose
+
+	config_get_bool enabled main enabled 0
+	if [ "$enabled" -ne 1 ]; then
+		cleanup_firewall
+		return 0
+	fi
+
+	config_get custom_ua main custom_ua ""
+	config_get queues main queues 4
+	config_get queue_start main queue_start 10010
+	config_get lan_iface main lan_iface "br-lan"
+	config_get_bool ebpf_enabled main ebpf_enabled 1
+	config_get ebpf_dir main ebpf_dir "ingress"
+	config_get_bool handle_fw main handle_fw 1
+	config_get_bool bypass_443 main bypass_443 1
+	config_get_bool bypass_intranet main bypass_intranet 1
+	config_get flow_offload main flow_offload "auto"
+	config_get flow_devices main flow_devices ""
+	config_get_bool verbose main verbose 0
+
+	[ "$queues" -lt 1 ] 2>/dev/null && queues=1
+	local queue_end=$((queue_start + queues - 1))
+
+	if [ "$handle_fw" -eq 1 ]; then
+		setup_firewall "$queue_start" "$queue_end" "$bypass_443" "$bypass_intranet" "$flow_offload" "$flow_devices" "$lan_iface"
+	else
+		cleanup_firewall
+	fi
+
+	procd_open_instance "ua2f-rs"
+	procd_set_param command "$PROG" -q "$queue_start" -n "$queues"
+
+	if [ -n "$custom_ua" ]; then
+		procd_append_param command -f "$custom_ua"
+	fi
+
+	# Aya creates clsact qdisc directly via Netlink (no external /sbin/tc required);
+	# pre-load clsact/BPF kmods if modular and fall back gracefully in ua2f-core if unsupported.
+	if [ "$ebpf_enabled" -eq 1 ] && [ -f "$EBPF_OBJ" ]; then
+		modprobe sch_ingress 2>/dev/null || true
+		modprobe cls_bpf 2>/dev/null || true
+		procd_append_param command --ebpf "$EBPF_OBJ" --ebpf-iface "$lan_iface" --ebpf-dir "$ebpf_dir"
+	fi
+
+	if [ "$verbose" -eq 1 ]; then
+		procd_append_param command -v
+	fi
+
+	procd_set_param respawn
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+}
+
+reload_fw() {
+	config_load ua2f_rs
+
+	local enabled queues queue_start lan_iface handle_fw bypass_443 bypass_intranet flow_offload flow_devices
+	config_get_bool enabled main enabled 0
+	[ "$enabled" -eq 1 ] || return 0
+
+	config_get_bool handle_fw main handle_fw 1
+	[ "$handle_fw" -eq 1 ] || return 0
+
+	config_get queues main queues 4
+	config_get queue_start main queue_start 10010
+	config_get lan_iface main lan_iface "br-lan"
+	config_get_bool bypass_443 main bypass_443 1
+	config_get_bool bypass_intranet main bypass_intranet 1
+	config_get flow_offload main flow_offload "auto"
+	config_get flow_devices main flow_devices ""
+
+	[ "$queues" -lt 1 ] 2>/dev/null && queues=1
+	local queue_end=$((queue_start + queues - 1))
+	setup_firewall "$queue_start" "$queue_end" "$bypass_443" "$bypass_intranet" "$flow_offload" "$flow_devices" "$lan_iface"
+}
+
+stop_service() {
+	cleanup_firewall
+}
+
+reload_service() {
+	stop
+	start
+}
+
+service_triggers() {
+	procd_add_reload_trigger "ua2f_rs" "firewall"
+}

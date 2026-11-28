@@ -1,0 +1,6 @@
+#!/bin/sh
+# Re-apply ua2f-rs nftables / fw4 flowtable rules after interface up (e.g. PPPoE reconnect)
+# without restarting the ua2f-core daemon or dropping active HTTP stream sessions.
+
+[ "$ACTION" = "ifup" ] || [ "$ACTION" = "ifupdate" ] || exit 0
+/etc/init.d/ua2f-rs running >/dev/null 2>&1 && /etc/init.d/ua2f-rs reload_fw >/dev/null 2>&1 || true

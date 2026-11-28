@@ -1,5 +1,6 @@
 # Rust / Cargo build artifacts (workspace + excluded ua2f-ebpf crate)
 target/
+dist/
 
 # Runtime / test / packet capture artifacts
 *.log

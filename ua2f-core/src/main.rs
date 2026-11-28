@@ -9,7 +9,11 @@ mod packet;
 use std::env;
 #[cfg(feature = "ebpf")]
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(target_has_atomic = "64")]
+type StatCounter = std::sync::atomic::AtomicU64;
+#[cfg(not(target_has_atomic = "64"))]
+type StatCounter = std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -30,27 +34,27 @@ extern "C" fn handle_signal(_sig: libc::c_int) {
 }
 
 struct RuntimeStats {
-    packets_seen: AtomicU64,
-    empty_payload_fastpath: AtomicU64,
-    l1_non_http_hits: AtomicU64,
-    marked_not_http: AtomicU64,
-    marked_keepalive: AtomicU64,
-    marked_close_offload: AtomicU64,
-    ua_rewritten: AtomicU64,
-    ct_destroyed: AtomicU64,
+    packets_seen: StatCounter,
+    empty_payload_fastpath: StatCounter,
+    l1_non_http_hits: StatCounter,
+    marked_not_http: StatCounter,
+    marked_keepalive: StatCounter,
+    marked_close_offload: StatCounter,
+    ua_rewritten: StatCounter,
+    ct_destroyed: StatCounter,
 }
 
 impl RuntimeStats {
     fn new() -> Self {
         Self {
-            packets_seen: AtomicU64::new(0),
-            empty_payload_fastpath: AtomicU64::new(0),
-            l1_non_http_hits: AtomicU64::new(0),
-            marked_not_http: AtomicU64::new(0),
-            marked_keepalive: AtomicU64::new(0),
-            marked_close_offload: AtomicU64::new(0),
-            ua_rewritten: AtomicU64::new(0),
-            ct_destroyed: AtomicU64::new(0),
+            packets_seen: StatCounter::new(0),
+            empty_payload_fastpath: StatCounter::new(0),
+            l1_non_http_hits: StatCounter::new(0),
+            marked_not_http: StatCounter::new(0),
+            marked_keepalive: StatCounter::new(0),
+            marked_close_offload: StatCounter::new(0),
+            ua_rewritten: StatCounter::new(0),
+            ct_destroyed: StatCounter::new(0),
         }
     }
 }

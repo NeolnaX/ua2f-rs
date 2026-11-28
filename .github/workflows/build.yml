@@ -1,0 +1,254 @@
+name: Build & Release
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - 'v*'
+  pull_request:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  CARGO_TERM_COLOR: always
+  EBPF_TOOLCHAIN: nightly-2025-12-01
+  NIGHTLY_TOOLCHAIN: nightly-2025-12-01
+  BPF_LINKER_VERSION: v0.13.0
+  OPENWRT_MIPS_TOOLCHAIN_URL: https://downloads.openwrt.org/releases/23.05.5/targets/ramips/mt7621/openwrt-toolchain-23.05.5-ramips-mt7621_gcc-12.3.0_musl.Linux-x86_64.tar.xz
+
+jobs:
+  test-and-ebpf:
+    name: Test & Build eBPF
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install nightly Rust toolchain for eBPF
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.EBPF_TOOLCHAIN }}
+          components: rust-src
+
+      - name: Cache Cargo build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            ua2f-ebpf
+          shared-key: test-and-ebpf-${{ env.EBPF_TOOLCHAIN }}
+
+      - name: Run workspace unit tests
+        run: cargo test --workspace
+
+      - name: Install prebuilt bpf-linker (${{ env.BPF_LINKER_VERSION }})
+        run: |
+          TMP_BPF="$(mktemp -d)"
+          curl -fsSL "https://github.com/aya-rs/bpf-linker/releases/download/${BPF_LINKER_VERSION}/bpf-linker-x86_64-unknown-linux-musl.tar.zst" \
+            | tar --zstd -xf - -C "$TMP_BPF"
+          BPF_BIN="$(find "$TMP_BPF" -name bpf-linker \( -type f -o -type l \) | head -n 1)"
+          test -n "$BPF_BIN"
+          install -Dm755 "$BPF_BIN" "$HOME/.local/bin/bpf-linker"
+          rm -rf "$TMP_BPF"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/bpf-linker" --version
+
+      - name: Compile ua2f-ebpf bytecode
+        run: |
+          cargo run -p xtask -- build-ebpf --release
+          file ua2f-ebpf/target/bpfel-unknown-none/release/ua2f-ebpf
+
+      - name: Upload ua2f-ebpf artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ua2f-ebpf
+          path: ua2f-ebpf/target/bpfel-unknown-none/release/ua2f-ebpf
+          if-no-files-found: error
+          retention-days: 7
+
+  build-cross:
+    name: Build (${{ matrix.target }})
+    needs: test-and-ebpf
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            ebpf: true
+            tier3: false
+          - target: aarch64-unknown-linux-musl
+            ebpf: true
+            tier3: false
+          - target: mipsel-unknown-linux-musl
+            ebpf: false
+            tier3: true
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Compute package version
+        id: meta
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VER="${GITHUB_REF_NAME#v}"
+          else
+            BASE_VER="$(awk -F'"' '/^version[[:space:]]*=/ { print $2; exit }' ua2f-core/Cargo.toml)"
+            VER="${BASE_VER}-git.${GITHUB_SHA::7}"
+          fi
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "Resolved package version: ${VER}"
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.tier3 && '' || matrix.target }}
+
+      - name: Install nightly Rust toolchain for Tier-3 build-std
+        if: matrix.tier3
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.NIGHTLY_TOOLCHAIN }}
+          components: rust-src
+
+      - name: Install host check utilities (x86_64 musl)
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends file binutils
+
+      - name: Set up aarch64 musl cross-linker
+        if: matrix.target == 'aarch64-unknown-linux-musl'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu file binutils
+          echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=aarch64-linux-gnu-gcc" >> "$GITHUB_ENV"
+
+      - name: Cache OpenWrt mipsel soft-float musl toolchain
+        if: matrix.target == 'mipsel-unknown-linux-musl'
+        id: mips-tc-cache
+        uses: actions/cache@v4
+        with:
+          path: /tmp/openwrt-mipsel-tc
+          key: openwrt-23.05.5-ramips-mt7621-musl-v2
+
+      - name: Set up OpenWrt mipsel soft-float musl toolchain
+        if: matrix.target == 'mipsel-unknown-linux-musl'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xz-utils file binutils
+          if [ ! -x /tmp/openwrt-mipsel-tc/bin/mipsel-openwrt-linux-musl-gcc ]; then
+            rm -rf /tmp/openwrt-mipsel-tc /tmp/openwrt-mipsel-tc-raw
+            mkdir -p /tmp/openwrt-mipsel-tc-raw /tmp/openwrt-mipsel-tc
+            curl -fsSL "$OPENWRT_MIPS_TOOLCHAIN_URL" | tar -xJf - -C /tmp/openwrt-mipsel-tc-raw
+            GCC_BIN="$(find /tmp/openwrt-mipsel-tc-raw -path '*/bin/mipsel-openwrt-linux-musl-gcc' | head -n 1)"
+            test -n "$GCC_BIN"
+            TC_ROOT="$(dirname "$(dirname "$GCC_BIN")")"
+            cp -a "$TC_ROOT"/. /tmp/openwrt-mipsel-tc/
+            rm -rf /tmp/openwrt-mipsel-tc-raw
+          fi
+          LIBGCC_EH="$(/tmp/openwrt-mipsel-tc/bin/mipsel-openwrt-linux-musl-gcc -print-file-name=libgcc_eh.a)"
+          ln -sf "$LIBGCC_EH" /tmp/openwrt-mipsel-tc/lib/libunwind.a
+          echo "/tmp/openwrt-mipsel-tc/bin" >> "$GITHUB_PATH"
+          echo "STAGING_DIR=/tmp/openwrt-mipsel-tc" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_MUSL_LINKER=mipsel-openwrt-linux-musl-gcc" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_MUSL_RUSTFLAGS=-C target-feature=+crt-static -C link-self-contained=no" >> "$GITHUB_ENV"
+
+      - name: Cache Cargo target build
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: cross-${{ matrix.target }}
+
+      - name: Download ua2f-ebpf artifact
+        if: matrix.ebpf
+        uses: actions/download-artifact@v4
+        with:
+          name: ua2f-ebpf
+          path: ebpf-out
+
+      - name: Build ua2f-core (${{ matrix.target }})
+        run: cargo run -p xtask -- build-core --release --target "${{ matrix.target }}"
+
+      - name: Verify static ELF binary
+        run: |
+          BIN="target/${{ matrix.target }}/release/ua2f-core"
+          file "$BIN"
+          if readelf -l "$BIN" | grep -q 'INTERP'; then
+            echo "Error: $BIN contains PT_INTERP (expected static musl binary)" >&2
+            exit 1
+          fi
+
+      - name: Package .tar.gz and OpenWrt .ipk
+        run: |
+          EBPF_ARGS=()
+          if [ "${{ matrix.ebpf }}" = "true" ]; then
+            EBPF_ARGS=(--ebpf ebpf-out/ua2f-ebpf)
+          else
+            EBPF_ARGS=(--no-ebpf)
+          fi
+          bash scripts/package_release.sh \
+            --target "${{ matrix.target }}" \
+            --version "${{ steps.meta.outputs.version }}" \
+            --bin "target/${{ matrix.target }}/release/ua2f-core" \
+            "${EBPF_ARGS[@]}" \
+            --out-dir dist
+          ls -lh dist/
+
+      - name: Upload target packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: pkg-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: Consolidate Artifacts & Release
+    needs: build-cross
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all target packages
+        uses: actions/download-artifact@v4
+        with:
+          pattern: pkg-*
+          merge-multiple: true
+          path: release-assets
+
+      - name: Generate SHA256SUMS
+        run: |
+          cd release-assets
+          sha256sum *.tar.gz *.ipk | sort -k2 > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Upload consolidated Actions artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ua2f-rs-packages
+          path: release-assets/*
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish GitHub Release on v* tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-assets/*
+          generate_release_notes: true
+          fail_on_unmatched_files: true
