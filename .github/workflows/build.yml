@@ -53,7 +53,14 @@ jobs:
           shared-key: test-and-ebpf-${{ env.EBPF_TOOLCHAIN }}
 
       - name: Run workspace unit tests
-        run: cargo test --workspace
+        run: |
+          cargo test --workspace
+          cargo test -p ua2f-core --no-default-features
+
+      - name: Test OpenWrt init and release packaging scripts
+        run: |
+          sh scripts/test_openwrt_init.sh
+          bash scripts/test_package_release.sh
 
       - name: Install prebuilt bpf-linker (${{ env.BPF_LINKER_VERSION }})
         run: |
@@ -207,6 +214,11 @@ jobs:
             --bin "target/${{ matrix.target }}/release/ua2f-core" \
             "${EBPF_ARGS[@]}" \
             --out-dir dist
+          bash scripts/verify_package_release.sh \
+            --target "${{ matrix.target }}" \
+            --version "${{ steps.meta.outputs.version }}" \
+            "${EBPF_ARGS[@]}" \
+            --dist-dir dist
           ls -lh dist/
 
       - name: Upload target packages

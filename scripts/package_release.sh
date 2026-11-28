@@ -103,9 +103,8 @@ fi
 INIT_SCRIPT="$ROOT/openwrt/ua2f-rs/files/ua2f-rs.init"
 UCI_CONFIG="$ROOT/openwrt/ua2f-rs/files/ua2f_rs.config"
 HOTPLUG_SCRIPT="$ROOT/openwrt/ua2f-rs/files/95-ua2f-rs.hotplug"
-NFT_SCRIPT="$ROOT/scripts/openwrt/99-ua2f-offload.nft"
 
-for f in "$INIT_SCRIPT" "$UCI_CONFIG" "$HOTPLUG_SCRIPT" "$NFT_SCRIPT"; do
+for f in "$INIT_SCRIPT" "$UCI_CONFIG" "$HOTPLUG_SCRIPT"; do
   if [ ! -f "$f" ]; then
     echo "Error: required OpenWrt asset missing: $f" >&2
     exit 1
@@ -153,7 +152,7 @@ if [ "$NO_EBPF" -eq 0 ] && [ -n "$EBPF_PATH" ]; then
 fi
 install -m 0755 "$INIT_SCRIPT" "$BUNDLE_DIR/openwrt/ua2f-rs.init"
 install -m 0644 "$UCI_CONFIG" "$BUNDLE_DIR/openwrt/ua2f_rs.config"
-install -m 0644 "$NFT_SCRIPT" "$BUNDLE_DIR/openwrt/99-ua2f-offload.nft"
+install -m 0755 "$HOTPLUG_SCRIPT" "$BUNDLE_DIR/openwrt/95-ua2f-rs.hotplug"
 
 TARBALL_OUT="$OUT_DIR/${BUNDLE_NAME}.tar.gz"
 tar "${TAR_OPTS[@]}" -C "$TMP_ROOT" -czf "$TARBALL_OUT" "$BUNDLE_NAME"
