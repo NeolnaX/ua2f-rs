@@ -121,3 +121,37 @@ fn main() -> ExitCode {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{target_needs_build_std, target_supports_ebpf};
+
+    #[test]
+    fn mips_targets_disable_ebpf_and_require_build_std() {
+        for target in ["mipsel-unknown-linux-musl", "mips-unknown-linux-musl"] {
+            assert!(
+                !target_supports_ebpf(Some(target)),
+                "{target} lacks aya-obj bindings and must build ua2f-core with --no-default-features"
+            );
+            assert!(
+                target_needs_build_std(Some(target)),
+                "{target} is a Rust Tier-3 target and must build with nightly -Z build-std=std,panic_abort"
+            );
+        }
+
+        for target in [
+            None,
+            Some("x86_64-unknown-linux-musl"),
+            Some("aarch64-unknown-linux-musl"),
+        ] {
+            assert!(
+                target_supports_ebpf(target),
+                "{target:?} should keep the default ebpf feature enabled"
+            );
+            assert!(
+                !target_needs_build_std(target),
+                "{target:?} has prebuilt rust-std and must not force nightly build-std"
+            );
+        }
+    }
+}
