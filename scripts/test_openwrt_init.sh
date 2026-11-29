@@ -367,4 +367,25 @@ assert_eq "$(wc -l < "$HOTPLUG_LOG" | tr -d ' ')" "0" "ifdown ignored by hotplug
 ACTION="ifup" UA2F_INIT_SCRIPT="$HOTPLUG_MOCK" sh "$HOTPLUG_FILE"
 assert_contains "$(cat "$HOTPLUG_LOG")" "reload_fw" "ifup triggers reload_fw when running"
 
+# --- Test 8: L3/L4 & Desync UCI validation, nftables rules, and flow_offload auto-downgrade ---
+setup_sandbox "l3_desync"
+UCI_ttl=64
+UCI_ipid_zero=1
+UCI_tcp_ts_clear=1
+UCI_tcp_win=65535
+UCI_block_quic=1
+UCI_desync_reorder=1
+UCI_desync_reorder_bytes=1500
+UCI_desync_reorder_packets=8
+UCI_desync_inject=1
+UCI_desync_inject_ttl=3
+UCI_desync_ports="80,443"
+UCI_flow_offload="auto"
+start_service
+assert_not_contains "$(cat "$FW4_CHAIN")" "ua2f-rs-ft" "ttl/ipid_zero auto-downgrades flow_offload to none"
+assert_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "meta mark 0x200cf counter return" "bypasses desync inject mark"
+assert_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "udp dport 443" "emits QUIC UDP/443 drop rule"
+assert_contains "$(cat "$PROCD_CMD_FILE")" "--ttl" "procd passes --ttl"
+assert_contains "$(cat "$PROCD_CMD_FILE")" "--desync-reorder" "procd passes --desync-reorder"
+
 echo "[test_openwrt_init] all init & hotplug assertions passed"

@@ -243,6 +243,10 @@ write_runtime_nft() {
 		echo "  chain postrouting_mangle {"
 		echo "    type filter hook postrouting priority mangle - 5; policy accept;"
 		echo ""
+		echo "    # Bypass fake desync-inject packets"
+		echo "    meta mark 0x200cf counter return"
+		[ "${UA2F_BLOCK_QUIC:-0}" = "1" ] && echo "    meta l4proto udp udp dport 443 counter drop"
+		echo ""
 		echo "    # Sync ct mark for packets rewritten in-kernel by ua2f-ebpf TC fast-path"
 		echo "    meta l4proto tcp ct direction original meta mark 0x2002c ct mark set 44 meta mark set 0 counter return"
 		echo "    meta l4proto tcp ct direction original meta mark 0x2002d ct mark set 45 meta mark set 0 counter return"
@@ -383,12 +387,23 @@ read_and_validate_core_uci() {
 
 apply_uci_firewall() {
 	local queues queue_start queue_end lan_iface bypass_443 bypass_intranet flow_offload flow_devices
+	local ttl ipid_zero block_quic
 	read_and_validate_core_uci || return 1
 
 	config_get_bool bypass_443 main bypass_443 1
 	config_get_bool bypass_intranet main bypass_intranet 1
 	config_get flow_offload main flow_offload "auto"
 	config_get flow_devices main flow_devices ""
+	config_get ttl main ttl 0
+	config_get_bool ipid_zero main ipid_zero 0
+	config_get_bool block_quic main block_quic 0
+
+	if is_uint "$ttl" && [ "$ttl" -gt 0 ]; then
+		flow_offload="none"
+	elif [ "$ipid_zero" -eq 1 ]; then
+		flow_offload="none"
+	fi
+	UA2F_BLOCK_QUIC="$block_quic"
 
 	setup_firewall "$queue_start" "$queue_end" "$bypass_443" "$bypass_intranet" "$flow_offload" "$flow_devices" "$lan_iface"
 }
@@ -443,6 +458,42 @@ start_service() {
 
 	if [ "$verbose" -eq 1 ]; then
 		procd_append_param command -v
+	fi
+
+	local ttl ipid_zero tcp_ts_clear tcp_win block_quic
+	local desync_reorder desync_reorder_bytes desync_reorder_packets desync_inject desync_inject_ttl desync_ports
+	config_get ttl main ttl 0
+	config_get_bool ipid_zero main ipid_zero 0
+	config_get_bool tcp_ts_clear main tcp_ts_clear 0
+	config_get tcp_win main tcp_win 0
+	config_get_bool block_quic main block_quic 0
+	config_get_bool desync_reorder main desync_reorder 0
+	config_get desync_reorder_bytes main desync_reorder_bytes 1500
+	config_get desync_reorder_packets main desync_reorder_packets 8
+	config_get_bool desync_inject main desync_inject 0
+	config_get desync_inject_ttl main desync_inject_ttl 3
+	config_get desync_ports main desync_ports ""
+
+	if is_uint "$ttl" && [ "$ttl" -gt 0 ] && [ "$ttl" -le 255 ]; then
+		procd_append_param command --ttl "$ttl"
+	fi
+	[ "$ipid_zero" -eq 1 ] && procd_append_param command --ipid-zero
+	[ "$tcp_ts_clear" -eq 1 ] && procd_append_param command --tcp-ts-clear
+	if is_uint "$tcp_win" && [ "$tcp_win" -gt 0 ] && [ "$tcp_win" -le 65535 ]; then
+		procd_append_param command --tcp-win "$tcp_win"
+	fi
+	[ "$block_quic" -eq 1 ] && procd_append_param command --block-quic
+	if [ "$desync_reorder" -eq 1 ]; then
+		procd_append_param command --desync-reorder
+		is_uint "$desync_reorder_bytes" && procd_append_param command --desync-reorder-bytes "$desync_reorder_bytes"
+		is_uint "$desync_reorder_packets" && procd_append_param command --desync-reorder-packets "$desync_reorder_packets"
+	fi
+	if [ "$desync_inject" -eq 1 ]; then
+		procd_append_param command --desync-inject
+		is_uint "$desync_inject_ttl" && [ "$desync_inject_ttl" -gt 0 ] && [ "$desync_inject_ttl" -le 255 ] && procd_append_param command --desync-inject-ttl "$desync_inject_ttl"
+	fi
+	if [ -n "$desync_ports" ]; then
+		procd_append_param command --desync-ports "$desync_ports"
 	fi
 
 	procd_set_param respawn
