@@ -157,6 +157,14 @@ pub struct HttpStreamDfa {
     confirmed_http: bool,
     /// Optional TCP sequence tracker to ignore duplicate retransmissions.
     pub next_seq: Option<u32>,
+    pub reordered_seq_end: Option<u32>,
+    pub desync_pkts: u8,
+    pub desync_bytes: u32,
+}
+
+pub fn scan_stateless(payload: &[u8], spans: &mut SmallVec<[UaSpan; 8]>) {
+    let mut dfa = HttpStreamDfa::new();
+    let _ = dfa.feed(payload, spans);
 }
 
 impl Default for HttpStreamDfa {
@@ -190,6 +198,9 @@ impl HttpStreamDfa {
             chunk_rem: 0,
             confirmed_http: false,
             next_seq: None,
+            reordered_seq_end: None,
+            desync_pkts: 0,
+            desync_bytes: 0,
         }
     }
 
@@ -210,6 +221,36 @@ impl HttpStreamDfa {
         self.chunk_size_acc = 0;
         self.chunk_size_has_digit = false;
         self.chunk_rem = 0;
+    }
+
+    /// Returns `true` while the per-connection desync reorder budget has room.
+    #[inline]
+    pub fn desync_reorder_budget_remaining(&self, max_bytes: u32, max_packets: u32) -> bool {
+        self.desync_bytes < max_bytes && (self.desync_pkts as u32) < max_packets
+    }
+
+    /// Returns `true` when `seq` starts before the end of the last reordered payload.
+    #[inline]
+    pub fn is_reordered_retransmit(&self, seq: u32) -> bool {
+        self.reordered_seq_end
+            .is_some_and(|end| (seq.wrapping_sub(end) as i32) < 0)
+    }
+
+    /// Commits one successfully sent/reordered packet and reports whether budget remains.
+    ///
+    /// Callers must only invoke this after both the raw second-half send and the local
+    /// first-half truncation succeeded, so failed sends never consume reorder budget.
+    pub fn commit_desync_reorder(
+        &mut self,
+        seq: u32,
+        payload_len: usize,
+        max_bytes: u32,
+        max_packets: u32,
+    ) -> bool {
+        self.desync_pkts = self.desync_pkts.saturating_add(1);
+        self.desync_bytes = self.desync_bytes.saturating_add(payload_len as u32);
+        self.reordered_seq_end = Some(seq.wrapping_add(payload_len as u32));
+        self.desync_reorder_budget_remaining(max_bytes, max_packets)
     }
 
     fn push_req_tail(&mut self, b: u8) {
@@ -732,7 +773,11 @@ mod tests {
 
     fn apply_spans(buf: &mut [u8], spans: &[UaSpan], template: &[u8]) {
         for s in spans {
-            fill_ua_replacement(&mut buf[s.offset..s.offset + s.len], template, s.repl_offset);
+            fill_ua_replacement(
+                &mut buf[s.offset..s.offset + s.len],
+                template,
+                s.repl_offset,
+            );
         }
     }
 
@@ -740,7 +785,9 @@ mod tests {
     fn tc01_single_packet_http_keepalive() {
         let mut dfa = HttpStreamDfa::new();
         let mut spans = SmallVec::new();
-        let mut pkt = b"GET / HTTP/1.1\r\nHost: 10.10.2.2\r\nUser-Agent: Mozilla/5.0 TestAgent\r\n\r\n".to_vec();
+        let mut pkt =
+            b"GET / HTTP/1.1\r\nHost: 10.10.2.2\r\nUser-Agent: Mozilla/5.0 TestAgent\r\n\r\n"
+                .to_vec();
         let verdict = dfa.feed(&pkt, &mut spans);
         assert_eq!(verdict, FlowVerdict::HttpKeepAlive);
         assert_eq!(spans.len(), 1);
@@ -804,7 +851,10 @@ mod tests {
         let mut dfa = HttpStreamDfa::new();
         let mut spans = SmallVec::new();
         let tls_client_hello = [0x16u8, 0x03, 0x01, 0x02, 0x00, 0x01, 0x00];
-        assert_eq!(dfa.feed(&tls_client_hello, &mut spans), FlowVerdict::NotHttp);
+        assert_eq!(
+            dfa.feed(&tls_client_hello, &mut spans),
+            FlowVerdict::NotHttp
+        );
         assert!(spans.is_empty());
     }
 

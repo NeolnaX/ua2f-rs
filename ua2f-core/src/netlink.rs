@@ -46,7 +46,6 @@ const NFQNL_CFG_CMD_UNBIND: u8 = 2;
 const NFQNL_COPY_PACKET: u8 = 2;
 
 // NFQUEUE config flags
-const NFQA_CFG_F_FAIL_OPEN: u32 = 1 << 0;
 const NFQA_CFG_F_CONNTRACK: u32 = 1 << 1;
 
 // NFQUEUE packet/verdict attributes (enum nfqnl_attr_type)
@@ -55,7 +54,8 @@ const NFQA_VERDICT_HDR: u16 = 2;
 const NFQA_PAYLOAD: u16 = 10;
 const NFQA_CT: u16 = 11;
 
-pub const NF_ACCEPT: u32 = 1;
+pub const NF_DROP: u32 = 0;
+const NF_ACCEPT: u32 = 1;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -92,7 +92,14 @@ struct NlMsgBuilder<'a> {
 }
 
 impl<'a> NlMsgBuilder<'a> {
-    fn new(buf: &'a mut [u8], msg_type: u16, flags: u16, seq: u32, family: u8, res_id: u16) -> Self {
+    fn new(
+        buf: &'a mut [u8],
+        msg_type: u16,
+        flags: u16,
+        seq: u32,
+        family: u8,
+        res_id: u16,
+    ) -> Self {
         let hdr = NlMsgHdr {
             nlmsg_len: 0,
             nlmsg_type: msg_type,
@@ -271,7 +278,7 @@ pub struct NfqSocket {
 
 impl NfqSocket {
     pub fn open(queue_num: u16, queue_maxlen: u32, copy_range: u32) -> io::Result<Self> {
-        let fd = open_nf_netlink_socket(512 * 1024)?;
+        let fd = open_nf_netlink_socket(8 * 1024 * 1024)?;
 
         // Set a short receive timeout so worker threads can react cleanly to shutdown signals.
         let tv = libc::timeval {
@@ -338,7 +345,10 @@ impl NfqSocket {
         params[4] = NFQNL_COPY_PACKET;
         b.put_attr(NFQA_CFG_PARAMS, &params);
         b.put_u32_be(NFQA_CFG_QUEUE_MAXLEN, queue_maxlen);
-        let flags = NFQA_CFG_F_FAIL_OPEN | NFQA_CFG_F_CONNTRACK;
+        // Do not set NFQA_CFG_F_FAIL_OPEN: nftables/iptables `--queue-bypass` already
+        // fails open when no daemon is bound, whereas FAIL_OPEN silently leaks unmodified
+        // HTTP User-Agents under multi-gigabit microbursts instead of letting TCP pacing work.
+        let flags = NFQA_CFG_F_CONNTRACK;
         b.put_u32_be(NFQA_CFG_FLAGS, flags);
         b.put_u32_be(NFQA_CFG_MASK, flags);
         let msg = b.finish();
@@ -352,7 +362,7 @@ impl NfqSocket {
     /// Returns `Ok(true)` if data was processed, `Ok(false)` on receive timeout/EINTR.
     pub fn recv_batch<F>(&mut self, mut handler: F) -> io::Result<bool>
     where
-        F: FnMut(&mut [u8], NfqPacketView) -> (Option<u32>, bool),
+        F: FnMut(&mut [u8], NfqPacketView) -> (bool, Option<u32>, Option<usize>),
     {
         let n = unsafe {
             libc::recv(
@@ -385,19 +395,24 @@ impl NfqSocket {
             if nlmsg_len < 20 || offset + nlmsg_len > total_len {
                 break;
             }
-            let nlmsg_type = u16::from_ne_bytes([
-                self.recv_buf[offset + 4],
-                self.recv_buf[offset + 5],
-            ]);
+            let nlmsg_type =
+                u16::from_ne_bytes([self.recv_buf[offset + 4], self.recv_buf[offset + 5]]);
 
             if nlmsg_type == ((NFNL_SUBSYS_QUEUE << 8) | NFQNL_MSG_PACKET) {
-                if let Some(view) = parse_nfq_packet(&self.recv_buf[offset + 20..offset + nlmsg_len], offset + 20) {
+                if let Some(view) =
+                    parse_nfq_packet(&self.recv_buf[offset + 20..offset + nlmsg_len], offset + 20)
+                {
                     let pkt_id = view.packet_id;
                     let payload_range = view.payload_range;
-                    let (new_ct_mark, modified) = handler(&mut self.recv_buf[..], view);
+                    let (drop_pkt, new_ct_mark, modified_len) =
+                        handler(&mut self.recv_buf[..], view);
 
-                    let mod_range = if modified { payload_range } else { None };
-                    self.send_verdict(pkt_id, NF_ACCEPT, new_ct_mark, mod_range)?;
+                    let verdict = if drop_pkt { NF_DROP } else { NF_ACCEPT };
+                    let mod_range = match (drop_pkt, payload_range, modified_len) {
+                        (false, Some((s, _)), Some(new_len)) => Some((s, s + new_len)),
+                        _ => None,
+                    };
+                    self.send_verdict(pkt_id, verdict, new_ct_mark, mod_range)?;
                 }
             }
 
@@ -636,14 +651,15 @@ impl ConntrackDestroyListener {
             if nlmsg_len < 20 || offset + nlmsg_len > total_len {
                 break;
             }
-            let nlmsg_type = u16::from_ne_bytes([
-                self.buf[offset + 4],
-                self.buf[offset + 5],
-            ]);
+            let nlmsg_type = u16::from_ne_bytes([self.buf[offset + 4], self.buf[offset + 5]]);
             if nlmsg_type == ((NFNL_SUBSYS_CTNETLINK << 8) | IPCTNL_MSG_CT_DELETE) {
                 let mut ct_id = None;
                 let mut ct_mark = 0u32;
-                parse_ct_attrs(&self.buf[offset + 20..offset + nlmsg_len], &mut ct_id, &mut ct_mark);
+                parse_ct_attrs(
+                    &self.buf[offset + 20..offset + nlmsg_len],
+                    &mut ct_id,
+                    &mut ct_mark,
+                );
                 if let Some(id) = ct_id {
                     on_destroy(id);
                 }

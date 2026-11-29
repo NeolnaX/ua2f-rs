@@ -41,12 +41,52 @@ impl ConnMark {
 pub const DEFAULT_QUEUE_START: u16 = 10010;
 pub const DEFAULT_QUEUE_COUNT: u16 = 4;
 pub const MAX_UA_TEMPLATE_LEN: usize = 256;
+pub const DESYNC_MAX_PORTS: usize = 8;
+pub const DESYNC_INJECT_SO_MARK: u32 = 0x200cf;
+pub const MIN_REWRITE_TTL: u8 = 10;
 
 /// Packet skb->mark values set by `ua2f-ebpf` TC fast-path to tell nftables that
 /// User-Agent rewriting already completed in-kernel and NFQUEUE can be bypassed.
 pub const EBPF_SKB_MARK_HTTP_KEEPALIVE: u32 = 0x2002c;
 pub const EBPF_SKB_MARK_HTTP_CLOSE: u32 = 0x2002d;
 pub const EBPF_SKB_MARK_BYPASS_EMPTY: u32 = 0x2002e;
+
+/// Shared L3/L4 anti-detection and DPI desync configuration between `ua2f-core` and `ua2f-ebpf`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PacketConfig {
+    pub ttl: u8,
+    pub ipid_zero: u8,
+    pub tcp_ts_clear: u8,
+    pub bypass_intranet: u8,
+    pub tcp_init_window: u16,
+    pub block_quic: u8,
+    pub desync_reorder: u8,
+    pub desync_reorder_bytes: u32,
+    pub desync_reorder_packets: u32,
+    pub desync_inject: u8,
+    pub desync_inject_ttl: u8,
+    pub desync_ports_len: u8,
+    pub is_ingress: u8,
+    pub desync_ports: [u16; DESYNC_MAX_PORTS],
+}
+
+impl PacketConfig {
+    pub fn port_matches_desync(&self, port: u16) -> bool {
+        if self.desync_ports_len == 0 {
+            return true;
+        }
+        let len = (self.desync_ports_len as usize).min(DESYNC_MAX_PORTS);
+        let mut i = 0;
+        while i < len {
+            if self.desync_ports[i] == port {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+}
 
 /// Fixed-size destination endpoint key shared between eBPF and userspace caches.
 #[repr(C)]
@@ -117,6 +157,28 @@ pub struct Stats {
     pub non_http: u64,
     pub http_keepalive: u64,
     pub http_close_offload: u64,
+    pub ttl_rewritten: u64,
+    pub ipid_zeroed: u64,
+    pub tcp_ts_cleared: u64,
+    pub tcp_win_rewritten: u64,
+    pub quic_blocked: u64,
+}
+
+impl Stats {
+    #[inline]
+    pub fn accumulate(&mut self, other: &Self) {
+        self.packets_seen += other.packets_seen;
+        self.ua_rewritten += other.ua_rewritten;
+        self.fallback_to_nfq += other.fallback_to_nfq;
+        self.non_http += other.non_http;
+        self.http_keepalive += other.http_keepalive;
+        self.http_close_offload += other.http_close_offload;
+        self.ttl_rewritten += other.ttl_rewritten;
+        self.ipid_zeroed += other.ipid_zeroed;
+        self.tcp_ts_cleared += other.tcp_ts_cleared;
+        self.tcp_win_rewritten += other.tcp_win_rewritten;
+        self.quic_blocked += other.quic_blocked;
+    }
 }
 
 #[cfg(feature = "user")]
@@ -124,4 +186,55 @@ unsafe impl aya::Pod for FlowKey {}
 #[cfg(feature = "user")]
 unsafe impl aya::Pod for UaTemplate {}
 #[cfg(feature = "user")]
+unsafe impl aya::Pod for PacketConfig {}
+#[cfg(feature = "user")]
 unsafe impl aya::Pod for Stats {}
+
+#[cfg(test)]
+mod tests {
+    use super::Stats;
+
+    #[test]
+    fn stats_accumulate_sums_all_fields() {
+        let mut total = Stats::default();
+        let cpu0 = Stats {
+            packets_seen: 10,
+            ua_rewritten: 2,
+            fallback_to_nfq: 1,
+            non_http: 3,
+            http_keepalive: 4,
+            http_close_offload: 5,
+            ttl_rewritten: 6,
+            ipid_zeroed: 7,
+            tcp_ts_cleared: 8,
+            tcp_win_rewritten: 9,
+            quic_blocked: 11,
+        };
+        let cpu1 = Stats {
+            packets_seen: 20,
+            ua_rewritten: 1,
+            fallback_to_nfq: 2,
+            non_http: 3,
+            http_keepalive: 4,
+            http_close_offload: 5,
+            ttl_rewritten: 6,
+            ipid_zeroed: 7,
+            tcp_ts_cleared: 8,
+            tcp_win_rewritten: 9,
+            quic_blocked: 12,
+        };
+        total.accumulate(&cpu0);
+        total.accumulate(&cpu1);
+        assert_eq!(total.packets_seen, 30);
+        assert_eq!(total.ua_rewritten, 3);
+        assert_eq!(total.fallback_to_nfq, 3);
+        assert_eq!(total.non_http, 6);
+        assert_eq!(total.http_keepalive, 8);
+        assert_eq!(total.http_close_offload, 10);
+        assert_eq!(total.ttl_rewritten, 12);
+        assert_eq!(total.ipid_zeroed, 14);
+        assert_eq!(total.tcp_ts_cleared, 16);
+        assert_eq!(total.tcp_win_rewritten, 18);
+        assert_eq!(total.quic_blocked, 23);
+    }
+}

@@ -3,8 +3,11 @@ mod checksum;
 #[cfg(feature = "ebpf")]
 mod ebpf_loader;
 mod http_dfa;
+mod l3_desync;
 mod netlink;
 mod packet;
+#[cfg(test)]
+mod regression_tests;
 
 use std::env;
 #[cfg(feature = "ebpf")]
@@ -19,13 +22,21 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use smallvec::SmallVec;
-use ua2f_common::{ConnMark, DEFAULT_QUEUE_COUNT, DEFAULT_QUEUE_START};
+use ua2f_common::{
+    ConnMark, PacketConfig, DEFAULT_QUEUE_COUNT, DEFAULT_QUEUE_START, DESYNC_MAX_PORTS,
+};
 
 use crate::cache::{NonHttpL1Cache, SessionTable};
 use crate::checksum::update_tcp_checksum_incremental;
-use crate::http_dfa::{fill_ua_replacement, looks_like_http_start, FlowVerdict, UaSpan};
+use crate::http_dfa::{
+    fill_ua_replacement, looks_like_http_start, scan_stateless, FlowVerdict, UaSpan,
+};
+use crate::l3_desync::{
+    apply_l3_l4_mutations, build_desync_inject_packet, build_desync_reorder_second_half,
+    choose_desync_split_point, is_intranet_dst, truncate_desync_reorder_first_half, RawInjector,
+};
 use crate::netlink::{ConntrackDestroyListener, NfqSocket};
-use crate::packet::{parse_tcp_packet, TCP_FIN, TCP_RST};
+use crate::packet::{parse_ip_packet, parse_tcp_from_ip, udp_dst_port, TCP_FIN, TCP_RST};
 
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 
@@ -42,6 +53,14 @@ struct RuntimeStats {
     marked_close_offload: StatCounter,
     ua_rewritten: StatCounter,
     ct_destroyed: StatCounter,
+    l3_mutated: StatCounter,
+    ttl_rewritten: StatCounter,
+    ipid_zeroed: StatCounter,
+    tcp_ts_cleared: StatCounter,
+    tcp_win_rewritten: StatCounter,
+    quic_blocked: StatCounter,
+    desync_reordered: StatCounter,
+    desync_injected: StatCounter,
 }
 
 impl RuntimeStats {
@@ -55,8 +74,56 @@ impl RuntimeStats {
             marked_close_offload: StatCounter::new(0),
             ua_rewritten: StatCounter::new(0),
             ct_destroyed: StatCounter::new(0),
+            l3_mutated: StatCounter::new(0),
+            ttl_rewritten: StatCounter::new(0),
+            ipid_zeroed: StatCounter::new(0),
+            tcp_ts_cleared: StatCounter::new(0),
+            tcp_win_rewritten: StatCounter::new(0),
+            quic_blocked: StatCounter::new(0),
+            desync_reordered: StatCounter::new(0),
+            desync_injected: StatCounter::new(0),
         }
     }
+}
+
+/// Applies the post-reorder safety rules to a DFA verdict.
+///
+/// - `HttpCloseOffload` after a successful reorder is downgraded to `HttpKeepAlive` so the
+///   session is not deleted and connmark 45 is not applied: if the reordered first half is
+///   lost and retransmitted, the retransmission must still enter NFQUEUE for UA rewriting.
+/// - `NotHttp` after a successful reorder is deferred (`NeedMore`) while reorder budget
+///   remains, keeping the session alive so multi-packet non-HTTP handshakes (for example a
+///   fragmented TLS ClientHello) can consume the remaining reorder packet/byte budget before
+///   the flow is handed to flowtable offload.
+pub(crate) fn resolve_verdict_after_reorder(
+    verdict: FlowVerdict,
+    did_reorder: bool,
+    desync_budget_remaining: bool,
+) -> FlowVerdict {
+    if !did_reorder {
+        return verdict;
+    }
+    match verdict {
+        FlowVerdict::HttpCloseOffload => FlowVerdict::HttpKeepAlive,
+        FlowVerdict::NotHttp if desync_budget_remaining => FlowVerdict::NeedMore,
+        _ => verdict,
+    }
+}
+
+fn parse_desync_ports(raw: &str, out: &mut [u16; DESYNC_MAX_PORTS]) -> u8 {
+    let mut len = 0usize;
+    for tok in raw.split(|c: char| c == ',' || c.is_whitespace()) {
+        if tok.is_empty() || len >= DESYNC_MAX_PORTS {
+            continue;
+        }
+        if let Ok(port) = tok.parse::<u16>() {
+            if port > 0 {
+                out[len] = port;
+                len += 1;
+            }
+        }
+    }
+    len as u8
 }
 
 #[derive(Clone)]
@@ -69,18 +136,26 @@ struct Config {
     ebpf_obj: Option<String>,
     ebpf_iface: Option<String>,
     ebpf_dir: String,
+    pkt_cfg: PacketConfig,
 }
 
 fn parse_args() -> Config {
     let mut cfg = Config {
         queue_start: DEFAULT_QUEUE_START,
         queue_count: DEFAULT_QUEUE_COUNT,
-        queue_maxlen: 4096,
+        queue_maxlen: 16384,
         ua_template: Vec::new(), // empty => fill with 'F'
         verbose: false,
         ebpf_obj: None,
         ebpf_iface: None,
         ebpf_dir: "ingress".to_string(),
+        pkt_cfg: PacketConfig {
+            bypass_intranet: 1,
+            desync_reorder_bytes: 1500,
+            desync_reorder_packets: 8,
+            desync_inject_ttl: 3,
+            ..Default::default()
+        },
     };
     let args: Vec<String> = env::args().skip(1).collect();
     let mut i = 0;
@@ -95,7 +170,7 @@ fn parse_args() -> Config {
                 i += 2;
             }
             "--maxlen" if i + 1 < args.len() => {
-                cfg.queue_maxlen = args[i + 1].parse().unwrap_or(4096);
+                cfg.queue_maxlen = args[i + 1].parse().unwrap_or(16384);
                 i += 2;
             }
             "-f" | "--ua" if i + 1 < args.len() => {
@@ -112,6 +187,65 @@ fn parse_args() -> Config {
             }
             "--ebpf-dir" if i + 1 < args.len() => {
                 cfg.ebpf_dir = args[i + 1].clone();
+                i += 2;
+            }
+            "--ttl" if i + 1 < args.len() => {
+                cfg.pkt_cfg.ttl = args[i + 1].parse().unwrap_or(0);
+                i += 2;
+            }
+            "--ipid-zero" => {
+                cfg.pkt_cfg.ipid_zero = 1;
+                i += 1;
+            }
+            "--tcp-ts-clear" => {
+                cfg.pkt_cfg.tcp_ts_clear = 1;
+                i += 1;
+            }
+            "--tcp-win" if i + 1 < args.len() => {
+                cfg.pkt_cfg.tcp_init_window = args[i + 1].parse().unwrap_or(0);
+                i += 2;
+            }
+            "--block-quic" => {
+                cfg.pkt_cfg.block_quic = 1;
+                i += 1;
+            }
+            "--bypass-intranet" => {
+                cfg.pkt_cfg.bypass_intranet = 1;
+                i += 1;
+            }
+            "--no-bypass-intranet" => {
+                cfg.pkt_cfg.bypass_intranet = 0;
+                i += 1;
+            }
+            "--desync-reorder" => {
+                cfg.pkt_cfg.desync_reorder = 1;
+                i += 1;
+            }
+            "--desync-reorder-bytes" if i + 1 < args.len() => {
+                // Match the OpenWrt init validation upper bound.
+                cfg.pkt_cfg.desync_reorder_bytes =
+                    args[i + 1].parse::<u32>().unwrap_or(1500).min(1_048_576);
+                i += 2;
+            }
+            "--desync-reorder-packets" if i + 1 < args.len() => {
+                cfg.pkt_cfg.desync_reorder_packets =
+                    args[i + 1].parse::<u32>().unwrap_or(8).min(u8::MAX as u32);
+                i += 2;
+            }
+            "--desync-inject" => {
+                cfg.pkt_cfg.desync_inject = 1;
+                i += 1;
+            }
+            "--desync-inject-ttl" if i + 1 < args.len() => {
+                // Keep the injected TTL in 0..=8 so fake segments expire before reaching
+                // the real peer while still traversing the on-path DPI device.
+                cfg.pkt_cfg.desync_inject_ttl =
+                    args[i + 1].parse::<u32>().unwrap_or(3).min(8) as u8;
+                i += 2;
+            }
+            "--desync-ports" if i + 1 < args.len() => {
+                cfg.pkt_cfg.desync_ports_len =
+                    parse_desync_ports(&args[i + 1], &mut cfg.pkt_cfg.desync_ports);
                 i += 2;
             }
             "-v" | "--verbose" => {
@@ -143,64 +277,159 @@ fn parse_args() -> Config {
 
 fn run_worker(
     queue_num: u16,
+    mut sock: NfqSocket,
     cfg: Config,
     sessions: Arc<SessionTable>,
     stats: Arc<RuntimeStats>,
 ) {
-    let mut sock = match NfqSocket::open(queue_num, cfg.queue_maxlen, 16000) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("[ua2f-core] failed to open NFQUEUE {queue_num}: {e}");
-            return;
-        }
-    };
-
     let mut l1_cache = NonHttpL1Cache::new();
     let mut spans: SmallVec<[UaSpan; 8]> = SmallVec::new();
-    // Reusable 1 KiB stack buffer for old/new bytes during RFC 1624 checksum update.
     let mut old_tmp = [0u8; 512];
     let mut new_tmp = [0u8; 512];
+    let mut inject_buf = [0u8; 128];
+    let mut reorder_buf = if cfg.pkt_cfg.desync_reorder != 0 {
+        Vec::with_capacity(2048)
+    } else {
+        Vec::new()
+    };
+    let raw_injector = if cfg.pkt_cfg.desync_inject != 0 || cfg.pkt_cfg.desync_reorder != 0 {
+        match RawInjector::open() {
+            Ok(inj) => Some(inj),
+            Err(e) => {
+                eprintln!(
+                    "[ua2f-core q={queue_num}] warning: raw injector unavailable ({e}); desync disabled"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     while !SHUTDOWN.load(Ordering::Relaxed) {
         let res = sock.recv_batch(|buf, view| {
             stats.packets_seen.fetch_add(1, Ordering::Relaxed);
 
             let Some((p_start, p_end)) = view.payload_range else {
-                return (None, false);
+                return (false, None, None);
             };
             let pkt = &mut buf[p_start..p_end];
-            let Some(info) = parse_tcp_packet(pkt) else {
-                return (None, false);
+            let orig_len = pkt.len();
+
+            let Some(ip) = parse_ip_packet(pkt) else {
+                return (false, None, None);
+            };
+
+            // Block QUIC (UDP/443) if routed to NFQUEUE.
+            if cfg.pkt_cfg.block_quic != 0 && udp_dst_port(pkt, ip) == Some(443) {
+                stats.quic_blocked.fetch_add(1, Ordering::Relaxed);
+                return (true, None, None);
+            }
+
+            let tcp_info = parse_tcp_from_ip(pkt, ip);
+
+            // Desync Inject: on incoming reply-direction SYN-ACK, inject low-TTL fake PSH+ACK to confuse DPI.
+            if cfg.pkt_cfg.desync_inject != 0 {
+                if let Some(info) = tcp_info {
+                    if (info.tcp_flags & 0x12) == 0x12 {
+                        if !ip.is_fragmented
+                            && ip.frag_off == 0
+                            && info.src_port != 22
+                            && cfg.pkt_cfg.port_matches_desync(info.src_port)
+                            && raw_injector
+                                .as_ref()
+                                .is_some_and(|inj| inj.supports(ip.is_ipv6))
+                        {
+                            if let Some(ref inj) = raw_injector {
+                                if let Some((ilen, is_v6, dst)) = build_desync_inject_packet(
+                                    pkt,
+                                    ip,
+                                    cfg.pkt_cfg.desync_inject_ttl,
+                                    &mut inject_buf,
+                                ) {
+                                    let skip_intranet = cfg.pkt_cfg.bypass_intranet != 0
+                                        && is_intranet_dst(is_v6, &dst);
+                                    if !skip_intranet {
+                                        match inj.send_packet(&inject_buf[..ilen], is_v6, dst) {
+                                            Ok(()) => {
+                                                stats.desync_injected.fetch_add(1, Ordering::Relaxed);
+                                            }
+                                            Err(e) if cfg.verbose => {
+                                                eprintln!(
+                                                    "[ua2f-core q={queue_num}] desync inject failed: {e}"
+                                                );
+                                            }
+                                            Err(_) => {}
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        return (false, None, None);
+                    }
+                }
+            }
+
+            let l3_res = apply_l3_l4_mutations(pkt, ip, &cfg.pkt_cfg);
+            if l3_res.modified {
+                stats.l3_mutated.fetch_add(1, Ordering::Relaxed);
+                if l3_res.ttl_rewritten {
+                    stats.ttl_rewritten.fetch_add(1, Ordering::Relaxed);
+                }
+                if l3_res.ipid_zeroed {
+                    stats.ipid_zeroed.fetch_add(1, Ordering::Relaxed);
+                }
+                if l3_res.tcp_ts_cleared {
+                    stats.tcp_ts_cleared.fetch_add(1, Ordering::Relaxed);
+                }
+                if l3_res.tcp_win_rewritten {
+                    stats.tcp_win_rewritten.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+
+            let Some(info) = tcp_info else {
+                return (false, None, if l3_res.modified { Some(orig_len) } else { None });
             };
 
             // L0 Fast Path: empty TCP payload (SYN / ACK / FIN / RST) -> accept immediately.
             if info.payload_len == 0 {
                 stats.empty_payload_fastpath.fetch_add(1, Ordering::Relaxed);
                 if (info.tcp_flags & (TCP_FIN | TCP_RST)) != 0 {
-                    if let Some(cid) = view.ct_id {
-                        sessions.remove(cid);
-                    }
+                    sessions.remove(view.ct_id.unwrap_or(info.flow_hash));
                 }
-                return (None, false);
+                return (false, None, if l3_res.modified { Some(orig_len) } else { None });
             }
 
             // Already classified as NotHttp or CloseOffload -> accept.
             let cur_mark = ConnMark::from_u32(view.ct_mark);
             if cur_mark == ConnMark::NotHttp || cur_mark == ConnMark::HttpCloseOffload {
-                return (None, false);
+                return (false, None, if l3_res.modified { Some(orig_len) } else { None });
             }
 
             let now = Instant::now();
             let payload_slice = &pkt[info.payload_offset..info.payload_offset + info.payload_len];
 
+            let desync_reorder_candidate = cfg.pkt_cfg.desync_reorder != 0
+                && !ip.is_fragmented
+                && ip.frag_off == 0
+                && raw_injector
+                    .as_ref()
+                    .is_some_and(|inj| inj.supports(ip.is_ipv6))
+                && cfg.pkt_cfg.port_matches_desync(info.dst_key.dst_port)
+                && info.payload_len > 1
+                && (info.tcp_flags & 0x07) == 0;
+
             // L1 Fast Path: thread-local non-HTTP destination cache for unclassified flows.
-            // Guarded by a 2ns HTTP-method-start check so protocol reuse on the same port never leaks.
-            if cur_mark == ConnMark::Unclassified {
+            if cur_mark == ConnMark::Unclassified && !desync_reorder_candidate {
                 if l1_cache.contains_fresh(&info.dst_key, now) {
                     if !looks_like_http_start(payload_slice) {
                         stats.l1_non_http_hits.fetch_add(1, Ordering::Relaxed);
                         stats.marked_not_http.fetch_add(1, Ordering::Relaxed);
-                        return (Some(ConnMark::NOT_HTTP), false);
+                        return (
+                            false,
+                            Some(ConnMark::NOT_HTTP),
+                            if l3_res.modified { Some(orig_len) } else { None },
+                        );
                     } else {
                         l1_cache.remove(&info.dst_key);
                     }
@@ -208,27 +437,32 @@ fn run_worker(
             }
 
             // L2 Streaming HTTP DFA (supports cross-TCP-segment UA & Keep-Alive).
-            let conn_id = view.ct_id.unwrap_or_else(|| {
-                // Fallback hash if kernel didn't provide CTA_ID
-                info.dst_key.dst_port as u32
-            });
+            let conn_id = view.ct_id.unwrap_or(info.flow_hash);
+            let mut can_reorder = false;
 
             let verdict = sessions.with_session(conn_id, now, |dfa| {
-                // Guard against exact duplicate TCP retransmissions.
                 if let Some(expected_seq) = dfa.next_seq {
                     let diff = info.seq.wrapping_sub(expected_seq) as i32;
                     if diff < 0 && (diff.unsigned_abs() as usize) >= info.payload_len {
-                        // Pure retransmit of already-processed segment: scan statelessly for UA
-                        // if it happens to contain one, without advancing DFA state.
                         spans.clear();
+                        scan_stateless(payload_slice, &mut spans);
                         return FlowVerdict::HttpKeepAlive;
                     }
+                }
+                if desync_reorder_candidate {
+                    // Only decide here; packet budget/state is committed after the raw
+                    // second-half send and first-half truncation both succeed.
+                    can_reorder = !dfa.is_reordered_retransmit(info.seq)
+                        && dfa.desync_reorder_budget_remaining(
+                            cfg.pkt_cfg.desync_reorder_bytes,
+                            cfg.pkt_cfg.desync_reorder_packets,
+                        );
                 }
                 dfa.next_seq = Some(info.seq.wrapping_add(info.payload_len as u32));
                 dfa.feed(payload_slice, &mut spans)
             });
 
-            let mut modified = false;
+            let mut modified_len = if l3_res.modified { Some(orig_len) } else { None };
             if !spans.is_empty() {
                 for span in &spans {
                     let abs_start = info.payload_offset + span.offset;
@@ -254,25 +488,78 @@ fn run_worker(
                         done += chunk_len;
                     }
                 }
-                modified = true;
+                modified_len = Some(orig_len);
                 stats.ua_rewritten.fetch_add(1, Ordering::Relaxed);
-                if cfg.verbose {
-                    eprintln!(
-                        "[ua2f-core q={queue_num}] rewrote UA (ct_id={conn_id}, spans={}, verdict={verdict:?})",
-                        spans.len()
-                    );
+            }
+
+            let mut did_reorder = false;
+            let mut desync_budget_remaining = false;
+            if can_reorder {
+                if let Some(ref inj) = raw_injector {
+                    // Never cut through a User-Agent value: the second half is sent
+                    // out-of-order and may be lost/retransmitted, which would leak the
+                    // original UA bytes if the split landed inside the UA span.
+                    let min_split = spans.iter().map(|s| s.offset + s.len).max().unwrap_or(0);
+                    if let Some(split_point) =
+                        choose_desync_split_point(info.payload_len, min_split)
+                    {
+                        if let Some(second) = build_desync_reorder_second_half(
+                            pkt,
+                            ip,
+                            info.tcp_offset,
+                            info.payload_offset,
+                            info.payload_len,
+                            split_point,
+                            &mut reorder_buf,
+                        ) {
+                            match inj.send_packet(
+                                &reorder_buf[..second.pkt_len],
+                                second.is_ipv6,
+                                second.dst_ip,
+                            ) {
+                                Ok(()) => {
+                                    if let Some(first_len) = truncate_desync_reorder_first_half(
+                                        pkt,
+                                        ip,
+                                        info.tcp_offset,
+                                        info.payload_offset,
+                                        info.payload_len,
+                                        split_point,
+                                    ) {
+                                        modified_len = Some(first_len);
+                                        stats.desync_reordered.fetch_add(1, Ordering::Relaxed);
+                                        did_reorder = true;
+                                        desync_budget_remaining =
+                                            sessions.with_session(conn_id, now, |dfa| {
+                                                dfa.commit_desync_reorder(
+                                                    info.seq,
+                                                    info.payload_len,
+                                                    cfg.pkt_cfg.desync_reorder_bytes,
+                                                    cfg.pkt_cfg.desync_reorder_packets,
+                                                )
+                                            });
+                                    }
+                                }
+                                Err(e) if cfg.verbose => {
+                                    eprintln!(
+                                        "[ua2f-core q={queue_num}] desync reorder send failed: {e}"
+                                    );
+                                }
+                                Err(_) => {}
+                            }
+                        }
+                    }
                 }
             }
 
+            let verdict =
+                resolve_verdict_after_reorder(verdict, did_reorder, desync_budget_remaining);
             let desired_mark = match verdict {
                 FlowVerdict::NotHttp => {
                     l1_cache.insert(info.dst_key, now);
                     sessions.remove(conn_id);
                     if cur_mark != ConnMark::NotHttp {
                         stats.marked_not_http.fetch_add(1, Ordering::Relaxed);
-                        if cfg.verbose {
-                            eprintln!("[ua2f-core q={queue_num}] ct_id={conn_id} -> mark=43 (NotHttp)");
-                        }
                         Some(ConnMark::NOT_HTTP)
                     } else {
                         None
@@ -281,9 +568,6 @@ fn run_worker(
                 FlowVerdict::HttpKeepAlive => {
                     if cur_mark != ConnMark::HttpKeepAlive {
                         stats.marked_keepalive.fetch_add(1, Ordering::Relaxed);
-                        if cfg.verbose {
-                            eprintln!("[ua2f-core q={queue_num}] ct_id={conn_id} -> mark=44 (HttpKeepAlive)");
-                        }
                         Some(ConnMark::HTTP_KEEPALIVE)
                     } else {
                         None
@@ -293,9 +577,6 @@ fn run_worker(
                     sessions.remove(conn_id);
                     if cur_mark != ConnMark::HttpCloseOffload {
                         stats.marked_close_offload.fetch_add(1, Ordering::Relaxed);
-                        if cfg.verbose {
-                            eprintln!("[ua2f-core q={queue_num}] ct_id={conn_id} -> mark=45 (HttpCloseOffload)");
-                        }
                         Some(ConnMark::HTTP_CLOSE_OFFLOAD)
                     } else {
                         None
@@ -304,7 +585,7 @@ fn run_worker(
                 FlowVerdict::NeedMore => None,
             };
 
-            (desired_mark, modified)
+            (false, desired_mark, modified_len)
         });
 
         if let Err(e) = res {
@@ -317,8 +598,14 @@ fn run_worker(
 
 fn main() {
     unsafe {
-        libc::signal(libc::SIGINT, handle_signal as *const () as libc::sighandler_t);
-        libc::signal(libc::SIGTERM, handle_signal as *const () as libc::sighandler_t);
+        libc::signal(
+            libc::SIGINT,
+            handle_signal as *const () as libc::sighandler_t,
+        );
+        libc::signal(
+            libc::SIGTERM,
+            handle_signal as *const () as libc::sighandler_t,
+        );
     }
 
     let cfg = parse_args();
@@ -334,6 +621,7 @@ fn main() {
                 iface,
                 &cfg.ebpf_dir,
                 &cfg.ua_template,
+                cfg.pkt_cfg,
             ) {
                 Ok(fp) => {
                     eprintln!(
@@ -345,6 +633,15 @@ fn main() {
                 }
                 Err(e) => {
                     eprintln!("[ua2f-core] warning: eBPF fast-path disabled ({e}); falling back to pure NFQUEUE");
+                    if cfg.pkt_cfg.ttl > 0
+                        || cfg.pkt_cfg.ipid_zero != 0
+                        || cfg.pkt_cfg.tcp_ts_clear != 0
+                        || cfg.pkt_cfg.tcp_init_window > 0
+                    {
+                        eprintln!(
+                            "[ua2f-core] warning: L3/L4 rewriting/desync is enabled but eBPF is unavailable; if the firewall has bypass_443=1, set ebpf_enabled=0 and reload the firewall so TCP/443 keeps entering NFQUEUE"
+                        );
+                    }
                     None
                 }
             }
@@ -352,10 +649,21 @@ fn main() {
         _ => None,
     };
 
+    let queue_end = match cfg.queue_start.checked_add(cfg.queue_count - 1) {
+        Some(end) => end,
+        None => {
+            eprintln!(
+                "[ua2f-core] fatal: invalid NFQUEUE range start={} count={} (exceeds 65535)",
+                cfg.queue_start, cfg.queue_count
+            );
+            std::process::exit(1);
+        }
+    };
+
     eprintln!(
         "[ua2f-core] starting on NFQUEUE {}..={} (workers={}, ua_mode={})",
         cfg.queue_start,
-        cfg.queue_start + cfg.queue_count - 1,
+        queue_end,
         cfg.queue_count,
         if cfg.ua_template.is_empty() {
             "repeat-'F'"
@@ -363,6 +671,24 @@ fn main() {
             "custom"
         }
     );
+
+    // Bind every NFQUEUE before spawning any worker. A single failed bind must abort
+    // startup instead of leaving that queue to `bypass`, which would silently leak
+    // unrewritten User-Agent packets.
+    let mut nfq_sockets = Vec::with_capacity(cfg.queue_count as usize);
+    for idx in 0..cfg.queue_count {
+        let qnum = cfg.queue_start + idx;
+        match NfqSocket::open(qnum, cfg.queue_maxlen, 16000) {
+            Ok(sock) => nfq_sockets.push((qnum, sock)),
+            Err(e) => {
+                eprintln!(
+                    "[ua2f-core] fatal: failed to bind NFQUEUE {qnum} (maxlen={}): {e}; aborting to avoid a silently bypassed queue",
+                    cfg.queue_maxlen
+                );
+                std::process::exit(1);
+            }
+        }
+    }
 
     // Conntrack DESTROY event listener + periodic 300s idle session sweeper.
     let ct_sessions = Arc::clone(&sessions);
@@ -402,15 +728,14 @@ fn main() {
 
     // NFQUEUE worker threads.
     let mut workers = Vec::with_capacity(cfg.queue_count as usize);
-    for idx in 0..cfg.queue_count {
-        let qnum = cfg.queue_start + idx;
+    for (qnum, sock) in nfq_sockets {
         let w_cfg = cfg.clone();
         let w_sessions = Arc::clone(&sessions);
         let w_stats = Arc::clone(&stats);
         let h = thread::Builder::new()
             .name(format!("nfq-{qnum}"))
             .stack_size(256 * 1024)
-            .spawn(move || run_worker(qnum, w_cfg, w_sessions, w_stats))
+            .spawn(move || run_worker(qnum, sock, w_cfg, w_sessions, w_stats))
             .expect("failed to spawn nfq worker");
         workers.push(h);
     }
@@ -424,17 +749,22 @@ fn main() {
     if let Some(ref fp) = ebpf_guard {
         let es = fp.read_stats();
         eprintln!(
-            "[ua2f-core] eBPF TC stats ({} {}): seen={}, ua_rewritten={}, fallback_to_nfq={}",
+            "[ua2f-core] eBPF TC stats ({} {}): seen={}, ua_rewritten={}, fallback_to_nfq={}, ttl_rewritten={}, ipid_zeroed={}, tcp_ts_cleared={}, tcp_win_rewritten={}, quic_blocked={}",
             fp.iface(),
             fp.attach_label(),
             es.packets_seen,
             es.ua_rewritten,
             es.fallback_to_nfq,
+            es.ttl_rewritten,
+            es.ipid_zeroed,
+            es.tcp_ts_cleared,
+            es.tcp_win_rewritten,
+            es.quic_blocked,
         );
     }
 
     eprintln!(
-        "[ua2f-core] shutdown stats: packets={}, l0_empty={}, l1_hits={}, not_http(43)={}, keepalive(44)={}, close_offload(45)={}, ua_rewritten={}, ct_destroyed={}, active_sessions={}",
+        "[ua2f-core] shutdown stats: packets={}, l0_empty={}, l1_hits={}, not_http(43)={}, keepalive(44)={}, close_offload(45)={}, ua_rewritten={}, l3_mutated={}, ttl_rewritten={}, ipid_zeroed={}, tcp_ts_cleared={}, tcp_win_rewritten={}, quic_blocked={}, desync_reordered={}, desync_injected={}, ct_destroyed={}, active_sessions={}",
         stats.packets_seen.load(Ordering::Relaxed),
         stats.empty_payload_fastpath.load(Ordering::Relaxed),
         stats.l1_non_http_hits.load(Ordering::Relaxed),
@@ -442,7 +772,60 @@ fn main() {
         stats.marked_keepalive.load(Ordering::Relaxed),
         stats.marked_close_offload.load(Ordering::Relaxed),
         stats.ua_rewritten.load(Ordering::Relaxed),
+        stats.l3_mutated.load(Ordering::Relaxed),
+        stats.ttl_rewritten.load(Ordering::Relaxed),
+        stats.ipid_zeroed.load(Ordering::Relaxed),
+        stats.tcp_ts_cleared.load(Ordering::Relaxed),
+        stats.tcp_win_rewritten.load(Ordering::Relaxed),
+        stats.quic_blocked.load(Ordering::Relaxed),
+        stats.desync_reordered.load(Ordering::Relaxed),
+        stats.desync_injected.load(Ordering::Relaxed),
         stats.ct_destroyed.load(Ordering::Relaxed),
         sessions.len(),
     );
+}
+
+#[cfg(test)]
+mod main_logic_tests {
+    use super::*;
+    use crate::http_dfa::HttpStreamDfa;
+
+    #[test]
+    fn reorder_downgrades_close_offload_and_defers_not_http() {
+        assert_eq!(
+            resolve_verdict_after_reorder(FlowVerdict::HttpCloseOffload, true, false),
+            FlowVerdict::HttpKeepAlive
+        );
+        assert_eq!(
+            resolve_verdict_after_reorder(FlowVerdict::HttpCloseOffload, false, false),
+            FlowVerdict::HttpCloseOffload
+        );
+        assert_eq!(
+            resolve_verdict_after_reorder(FlowVerdict::NotHttp, true, true),
+            FlowVerdict::NeedMore
+        );
+        assert_eq!(
+            resolve_verdict_after_reorder(FlowVerdict::NotHttp, true, false),
+            FlowVerdict::NotHttp
+        );
+        assert_eq!(
+            resolve_verdict_after_reorder(FlowVerdict::NotHttp, false, true),
+            FlowVerdict::NotHttp
+        );
+    }
+
+    #[test]
+    fn dfa_commits_reorder_budget_only_when_called() {
+        let mut dfa = HttpStreamDfa::new();
+        assert!(dfa.desync_reorder_budget_remaining(1500, 8));
+        assert!(!dfa.is_reordered_retransmit(1000));
+        assert_eq!(dfa.desync_pkts, 0);
+        assert_eq!(dfa.desync_bytes, 0);
+
+        assert!(dfa.commit_desync_reorder(1000, 100, 1500, 8));
+        assert_eq!(dfa.desync_pkts, 1);
+        assert_eq!(dfa.desync_bytes, 100);
+        assert!(dfa.is_reordered_retransmit(1050));
+        assert!(!dfa.is_reordered_retransmit(1100));
+    }
 }

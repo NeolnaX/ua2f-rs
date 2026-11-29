@@ -65,6 +65,7 @@ return view.extend({
 		s = m.section(form.NamedSection, 'main', 'ua2f_rs');
 		s.tab('general', _('General Settings'));
 		s.tab('offload', _('eBPF & Flowtable Offload'));
+		s.tab('l3_desync', _('L3/L4 & DPI Desync'));
 
 		// --- General Settings ---
 		o = s.taboption('general', form.Flag, 'enabled', _('Enable'));
@@ -199,6 +200,39 @@ return view.extend({
 		o.depends('flow_offload', 'auto');
 		o.depends('flow_offload', 'hardware');
 		o.depends('flow_offload', 'software');
+
+		// --- L3/L4 & DPI Desync ---
+		o = s.taboption('l3_desync', form.Value, 'ttl', _('Fixed IP TTL'), _('Set 1-255 to normalize IPv4 TTL / IPv6 Hop Limit (0 = disabled). Disables flowtable offload when active.'));
+		o.datatype = 'range(0,255)';
+		o.default = '0';
+
+		o = s.taboption('l3_desync', form.Flag, 'ipid_zero', _('Zero IPv4 Identification'), _('Set IPv4 ID field to 0. Disables flowtable offload when active.'));
+		o.default = '0';
+
+		o = s.taboption('l3_desync', form.Flag, 'tcp_ts_clear', _('Clear TCP SYN Timestamp'), _('Strip TCP Timestamp option on SYN packets (compatible with hardware offload).'));
+		o.default = '0';
+
+		o = s.taboption('l3_desync', form.Value, 'tcp_win', _('TCP SYN Initial Window'), _('Set 1-65535 (e.g. 65535) to normalize SYN initial window (0 = disabled).'));
+		o.datatype = 'range(0,65535)';
+		o.default = '0';
+
+		o = s.taboption('l3_desync', form.Flag, 'block_quic', _('Block QUIC (UDP/443)'), _('Drop outbound UDP port 443 to force HTTP/TCP fallback.'));
+		o.default = '0';
+
+		o = s.taboption('l3_desync', form.Flag, 'desync_reorder', _('Enable Desync Reorder'), _('Split initial TCP payload and send second half first to evade stateful DPI.'));
+		o.default = '0';
+
+		o = s.taboption('l3_desync', form.Flag, 'desync_inject', _('Enable Desync Inject'), _('Inject low-TTL fake PSH+ACK packet on SYN-ACK to confuse DPI.'));
+		o.default = '0';
+
+		o = s.taboption('l3_desync', form.Value, 'desync_inject_ttl', _('Desync Inject TTL'), _('Set 1-8 for the fake packet TTL (0 = auto).'));
+		o.datatype = 'range(0,8)';
+		o.default = '3';
+		o.depends('desync_inject', '1');
+
+		o = s.taboption('l3_desync', form.Value, 'desync_ports', _('Desync Target Ports'), _('Comma-separated ports (e.g. 80,443). Leave empty for all ports.'));
+		o.placeholder = '80,443';
+		o.rmempty = true;
 
 		return m.render();
 	}
