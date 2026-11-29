@@ -465,6 +465,7 @@ fn main() {
                 iface,
                 &cfg.ebpf_dir,
                 &cfg.ua_template,
+                cfg.pkt_cfg,
             ) {
                 Ok(fp) => {
                     eprintln!(

@@ -5,7 +5,7 @@ use aya::maps::PerCpuArray;
 use aya::programs::{tc, SchedClassifier, TcAttachType};
 use aya::util::nr_cpus;
 use aya::{Ebpf, EbpfLoader};
-use ua2f_common::{Stats, UaTemplate, MAX_UA_TEMPLATE_LEN};
+use ua2f_common::{PacketConfig, Stats, UaTemplate, MAX_UA_TEMPLATE_LEN};
 
 pub struct EbpfFastPath {
     bpf: Ebpf,
@@ -19,6 +19,7 @@ impl EbpfFastPath {
         iface: &str,
         direction: &str,
         ua_template: &[u8],
+        mut pkt_cfg: PacketConfig,
     ) -> Result<Self, String> {
         let bytes = fs::read(obj_path)
             .map_err(|e| format!("failed to read eBPF object {}: {e}", obj_path.display()))?;
@@ -59,6 +60,18 @@ impl EbpfFastPath {
         tpl_map
             .set(0, per_cpu_tpl, 0)
             .map_err(|e| format!("UA_TEMPLATE map set failed: {e}"))?;
+
+        pkt_cfg.is_ingress = if direction == "egress" { 0 } else { 1 };
+        if let Some(m) = bpf.map_mut("PKT_CONFIG") {
+            let per_cpu_cfg = aya::maps::PerCpuValues::try_from(vec![pkt_cfg; ncpus])
+                .map_err(|e| format!("PKT_CONFIG PerCpuValues init failed: {e}"))?;
+            let mut cfg_map: PerCpuArray<_, PacketConfig> = m
+                .try_into()
+                .map_err(|e| format!("PKT_CONFIG map cast failed: {e}"))?;
+            cfg_map
+                .set(0, per_cpu_cfg, 0)
+                .map_err(|e| format!("PKT_CONFIG map set failed: {e}"))?;
+        }
 
         // Ensure clsact qdisc exists on target interface (ignore EEXIST).
         let _ = tc::qdisc_add_clsact(iface);
