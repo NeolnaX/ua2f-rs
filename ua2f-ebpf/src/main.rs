@@ -8,7 +8,7 @@ use aya_ebpf::{
         bpf_skb_store_bytes,
     },
     macros::{classifier, map},
-    maps::{LruPerCpuHashMap, PerCpuArray},
+    maps::{LruHashMap, PerCpuArray},
     programs::TcContext,
 };
 use ua2f_common::{
@@ -58,7 +58,7 @@ static UA_TEMPLATE: PerCpuArray<UaTemplate> = PerCpuArray::with_max_entries(1, 0
 static PKT_CONFIG: PerCpuArray<PacketConfig> = PerCpuArray::with_max_entries(1, 0);
 
 #[map]
-static FLOW_DESYNC: LruPerCpuHashMap<u32, u32> = LruPerCpuHashMap::with_max_entries(4096, 0);
+static FLOW_DESYNC: LruHashMap<u32, u32> = LruHashMap::with_max_entries(4096, 0);
 
 #[map]
 static SCRATCH: PerCpuArray<ScratchState> = PerCpuArray::with_max_entries(1, 0);
@@ -250,24 +250,17 @@ fn try_ua2f_tc_fastpath(ctx: &TcContext) -> Result<i32, i64> {
     let proto = pkt_at(&sc.pkt, ETH_HDR_LEN + 9);
     let intranet = pcfg.bypass_intranet != 0 && is_intranet_ipv4(&sc.pkt);
 
-    if proto == IPPROTO_UDP {
-        if !intranet && pcfg.block_quic != 0 && load_len >= ETH_HDR_LEN + ihl + 8 {
-            let dport = u16::from_be_bytes([
-                pkt_at(&sc.pkt, ETH_HDR_LEN + ihl + 2),
-                pkt_at(&sc.pkt, ETH_HDR_LEN + ihl + 3),
-            ]);
-            if dport == 443 {
-                if let Some(stats) = STATS.get_ptr_mut(0) {
-                    unsafe { (*stats).quic_blocked += 1 };
-                }
-                return Ok(TC_ACT_SHOT);
+    if proto == IPPROTO_UDP && !intranet && pcfg.block_quic != 0 && load_len >= ETH_HDR_LEN + ihl + 8 {
+        let dport = u16::from_be_bytes([
+            pkt_at(&sc.pkt, ETH_HDR_LEN + ihl + 2),
+            pkt_at(&sc.pkt, ETH_HDR_LEN + ihl + 3),
+        ]);
+        if dport == 443 {
+            if let Some(stats) = STATS.get_ptr_mut(0) {
+                unsafe { (*stats).quic_blocked += 1 };
             }
+            return Ok(TC_ACT_SHOT);
         }
-        return Ok(TC_ACT_OK);
-    }
-
-    if proto != IPPROTO_TCP {
-        return Ok(TC_ACT_OK);
     }
 
     if !intranet {
@@ -309,8 +302,8 @@ fn try_ua2f_tc_fastpath(ctx: &TcContext) -> Result<i32, i64> {
             };
             let cur_ttl = pkt_at(&sc.pkt, ETH_HDR_LEN + 8);
             if cur_ttl >= MIN_REWRITE_TTL && cur_ttl != wire_ttl {
-                let old_word_be = u16::from_ne_bytes([cur_ttl, IPPROTO_TCP]);
-                let new_word_be = u16::from_ne_bytes([wire_ttl, IPPROTO_TCP]);
+                let old_word_be = u16::from_ne_bytes([cur_ttl, proto]);
+                let new_word_be = u16::from_ne_bytes([wire_ttl, proto]);
                 let _ = unsafe {
                     bpf_l3_csum_replace(
                         ctx.skb.skb,
@@ -334,6 +327,10 @@ fn try_ua2f_tc_fastpath(ctx: &TcContext) -> Result<i32, i64> {
                 }
             }
         }
+    }
+
+    if proto != IPPROTO_TCP {
+        return Ok(TC_ACT_OK);
     }
 
     let tcp_off = ETH_HDR_LEN + ihl;
