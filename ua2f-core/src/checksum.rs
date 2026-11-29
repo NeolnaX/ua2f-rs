@@ -102,7 +102,11 @@ pub fn compute_ipv4_header_checksum(iph: &[u8]) -> u16 {
         sum = (sum & 0xffff) + (sum >> 16);
     }
     let c = !(sum as u16);
-    if c == 0xffff { 0 } else { c }
+    if c == 0xffff {
+        0
+    } else {
+        c
+    }
 }
 
 pub fn compute_tcp_checksum_ipv4(src: [u8; 4], dst: [u8; 4], tcp_seg: &[u8]) -> u16 {
@@ -148,7 +152,11 @@ fn finish_tcp_checksum(mut sum: u32, tcp_seg: &[u8]) -> u16 {
         sum = (sum & 0xffff) + (sum >> 16);
     }
     let c = !(sum as u16);
-    if c == 0xffff { 0 } else { c }
+    if c == 0xffff {
+        0
+    } else {
+        c
+    }
 }
 
 #[cfg(test)]
@@ -178,7 +186,11 @@ fn full_tcp_checksum_ipv4(src: [u8; 4], dst: [u8; 4], tcp_seg: &[u8]) -> u16 {
         sum = (sum & 0xffff) + (sum >> 16);
     }
     let c = !(sum as u16);
-    if c == 0xffff { 0 } else { c }
+    if c == 0xffff {
+        0
+    } else {
+        c
+    }
 }
 
 #[cfg(test)]
@@ -207,13 +219,28 @@ mod tests {
             pkt[36..38].copy_from_slice(&init_csum.to_be_bytes());
 
             // Try mutating various slices (even/odd start, even/odd length, 1 byte, full UA)
-            for &(start, len) in &[(10, 1), (11, 1), (10, 2), (11, 2), (11, 3), (58, 46), (59, 45), (0, base_payload.len())] {
+            for &(start, len) in &[
+                (10, 1),
+                (11, 1),
+                (10, 2),
+                (11, 2),
+                (11, 3),
+                (58, 46),
+                (59, 45),
+                (0, base_payload.len()),
+            ] {
                 let mut test_pkt = pkt.clone();
                 let abs_start = 40 + start;
                 let old_bytes = test_pkt[abs_start..abs_start + len].to_vec();
                 let new_bytes = vec![b'F'; len];
                 test_pkt[abs_start..abs_start + len].copy_from_slice(&new_bytes);
-                update_tcp_checksum_incremental(&mut test_pkt, 20, 20 + start, &old_bytes, &new_bytes);
+                update_tcp_checksum_incremental(
+                    &mut test_pkt,
+                    20,
+                    20 + start,
+                    &old_bytes,
+                    &new_bytes,
+                );
 
                 let inc_csum = u16::from_be_bytes([test_pkt[36], test_pkt[37]]);
                 let full_csum = full_tcp_checksum_ipv4(src, dst, &test_pkt[20..]);
@@ -332,7 +359,9 @@ mod tests {
     #[test]
     fn compute_tcp_checksum_ipv6_and_incremental_update() {
         let src = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
-        let dst = [0x26, 0x06, 0x28, 0x00, 0x02, 0x20, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 0, 2];
+        let dst = [
+            0x26, 0x06, 0x28, 0x00, 0x02, 0x20, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 0, 2,
+        ];
         for payload in [b"HelloWorld".as_slice(), b"HelloWorld!".as_slice()] {
             let mut pkt = vec![0u8; 40 + 20 + payload.len()];
             pkt[0] = 0x60;

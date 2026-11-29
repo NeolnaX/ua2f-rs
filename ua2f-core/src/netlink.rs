@@ -92,7 +92,14 @@ struct NlMsgBuilder<'a> {
 }
 
 impl<'a> NlMsgBuilder<'a> {
-    fn new(buf: &'a mut [u8], msg_type: u16, flags: u16, seq: u32, family: u8, res_id: u16) -> Self {
+    fn new(
+        buf: &'a mut [u8],
+        msg_type: u16,
+        flags: u16,
+        seq: u32,
+        family: u8,
+        res_id: u16,
+    ) -> Self {
         let hdr = NlMsgHdr {
             nlmsg_len: 0,
             nlmsg_type: msg_type,
@@ -388,16 +395,17 @@ impl NfqSocket {
             if nlmsg_len < 20 || offset + nlmsg_len > total_len {
                 break;
             }
-            let nlmsg_type = u16::from_ne_bytes([
-                self.recv_buf[offset + 4],
-                self.recv_buf[offset + 5],
-            ]);
+            let nlmsg_type =
+                u16::from_ne_bytes([self.recv_buf[offset + 4], self.recv_buf[offset + 5]]);
 
             if nlmsg_type == ((NFNL_SUBSYS_QUEUE << 8) | NFQNL_MSG_PACKET) {
-                if let Some(view) = parse_nfq_packet(&self.recv_buf[offset + 20..offset + nlmsg_len], offset + 20) {
+                if let Some(view) =
+                    parse_nfq_packet(&self.recv_buf[offset + 20..offset + nlmsg_len], offset + 20)
+                {
                     let pkt_id = view.packet_id;
                     let payload_range = view.payload_range;
-                    let (drop_pkt, new_ct_mark, modified_len) = handler(&mut self.recv_buf[..], view);
+                    let (drop_pkt, new_ct_mark, modified_len) =
+                        handler(&mut self.recv_buf[..], view);
 
                     let verdict = if drop_pkt { NF_DROP } else { NF_ACCEPT };
                     let mod_range = match (drop_pkt, payload_range, modified_len) {
@@ -643,14 +651,15 @@ impl ConntrackDestroyListener {
             if nlmsg_len < 20 || offset + nlmsg_len > total_len {
                 break;
             }
-            let nlmsg_type = u16::from_ne_bytes([
-                self.buf[offset + 4],
-                self.buf[offset + 5],
-            ]);
+            let nlmsg_type = u16::from_ne_bytes([self.buf[offset + 4], self.buf[offset + 5]]);
             if nlmsg_type == ((NFNL_SUBSYS_CTNETLINK << 8) | IPCTNL_MSG_CT_DELETE) {
                 let mut ct_id = None;
                 let mut ct_mark = 0u32;
-                parse_ct_attrs(&self.buf[offset + 20..offset + nlmsg_len], &mut ct_id, &mut ct_mark);
+                parse_ct_attrs(
+                    &self.buf[offset + 20..offset + nlmsg_len],
+                    &mut ct_id,
+                    &mut ct_mark,
+                );
                 if let Some(id) = ct_id {
                     on_destroy(id);
                 }

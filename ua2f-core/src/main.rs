@@ -6,6 +6,8 @@ mod http_dfa;
 mod l3_desync;
 mod netlink;
 mod packet;
+#[cfg(test)]
+mod regression_tests;
 
 use std::env;
 #[cfg(feature = "ebpf")]
@@ -20,7 +22,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use smallvec::SmallVec;
-use ua2f_common::{ConnMark, PacketConfig, DEFAULT_QUEUE_COUNT, DEFAULT_QUEUE_START, DESYNC_MAX_PORTS};
+use ua2f_common::{
+    ConnMark, PacketConfig, DEFAULT_QUEUE_COUNT, DEFAULT_QUEUE_START, DESYNC_MAX_PORTS,
+};
 
 use crate::cache::{NonHttpL1Cache, SessionTable};
 use crate::checksum::update_tcp_checksum_incremental;
@@ -29,7 +33,7 @@ use crate::http_dfa::{
 };
 use crate::l3_desync::{
     apply_l3_l4_mutations, build_desync_inject_packet, build_desync_reorder_second_half,
-    is_intranet_dst, truncate_desync_reorder_first_half, RawInjector,
+    choose_desync_split_point, is_intranet_dst, truncate_desync_reorder_first_half, RawInjector,
 };
 use crate::netlink::{ConntrackDestroyListener, NfqSocket};
 use crate::packet::{parse_ip_packet, parse_tcp_from_ip, udp_dst_port, TCP_FIN, TCP_RST};
@@ -79,6 +83,30 @@ impl RuntimeStats {
             desync_reordered: StatCounter::new(0),
             desync_injected: StatCounter::new(0),
         }
+    }
+}
+
+/// Applies the post-reorder safety rules to a DFA verdict.
+///
+/// - `HttpCloseOffload` after a successful reorder is downgraded to `HttpKeepAlive` so the
+///   session is not deleted and connmark 45 is not applied: if the reordered first half is
+///   lost and retransmitted, the retransmission must still enter NFQUEUE for UA rewriting.
+/// - `NotHttp` after a successful reorder is deferred (`NeedMore`) while reorder budget
+///   remains, keeping the session alive so multi-packet non-HTTP handshakes (for example a
+///   fragmented TLS ClientHello) can consume the remaining reorder packet/byte budget before
+///   the flow is handed to flowtable offload.
+pub(crate) fn resolve_verdict_after_reorder(
+    verdict: FlowVerdict,
+    did_reorder: bool,
+    desync_budget_remaining: bool,
+) -> FlowVerdict {
+    if !did_reorder {
+        return verdict;
+    }
+    match verdict {
+        FlowVerdict::HttpCloseOffload => FlowVerdict::HttpKeepAlive,
+        FlowVerdict::NotHttp if desync_budget_remaining => FlowVerdict::NeedMore,
+        _ => verdict,
     }
 }
 
@@ -181,6 +209,10 @@ fn parse_args() -> Config {
                 cfg.pkt_cfg.block_quic = 1;
                 i += 1;
             }
+            "--bypass-intranet" => {
+                cfg.pkt_cfg.bypass_intranet = 1;
+                i += 1;
+            }
             "--no-bypass-intranet" => {
                 cfg.pkt_cfg.bypass_intranet = 0;
                 i += 1;
@@ -190,11 +222,14 @@ fn parse_args() -> Config {
                 i += 1;
             }
             "--desync-reorder-bytes" if i + 1 < args.len() => {
-                cfg.pkt_cfg.desync_reorder_bytes = args[i + 1].parse().unwrap_or(1500);
+                // Match the OpenWrt init validation upper bound.
+                cfg.pkt_cfg.desync_reorder_bytes =
+                    args[i + 1].parse::<u32>().unwrap_or(1500).min(1_048_576);
                 i += 2;
             }
             "--desync-reorder-packets" if i + 1 < args.len() => {
-                cfg.pkt_cfg.desync_reorder_packets = args[i + 1].parse().unwrap_or(8);
+                cfg.pkt_cfg.desync_reorder_packets =
+                    args[i + 1].parse::<u32>().unwrap_or(8).min(u8::MAX as u32);
                 i += 2;
             }
             "--desync-inject" => {
@@ -202,7 +237,10 @@ fn parse_args() -> Config {
                 i += 1;
             }
             "--desync-inject-ttl" if i + 1 < args.len() => {
-                cfg.pkt_cfg.desync_inject_ttl = args[i + 1].parse().unwrap_or(3);
+                // Keep the injected TTL in 0..=8 so fake segments expire before reaching
+                // the real peer while still traversing the on-path DPI device.
+                cfg.pkt_cfg.desync_inject_ttl =
+                    args[i + 1].parse::<u32>().unwrap_or(3).min(8) as u8;
                 i += 2;
             }
             "--desync-ports" if i + 1 < args.len() => {
@@ -239,18 +277,11 @@ fn parse_args() -> Config {
 
 fn run_worker(
     queue_num: u16,
+    mut sock: NfqSocket,
     cfg: Config,
     sessions: Arc<SessionTable>,
     stats: Arc<RuntimeStats>,
 ) {
-    let mut sock = match NfqSocket::open(queue_num, cfg.queue_maxlen, 16000) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("[ua2f-core] failed to open NFQUEUE {queue_num}: {e}");
-            return;
-        }
-    };
-
     let mut l1_cache = NonHttpL1Cache::new();
     let mut spans: SmallVec<[UaSpan; 8]> = SmallVec::new();
     let mut old_tmp = [0u8; 512];
@@ -301,8 +332,15 @@ fn run_worker(
             if cfg.pkt_cfg.desync_inject != 0 {
                 if let Some(info) = tcp_info {
                     if (info.tcp_flags & 0x12) == 0x12 {
-                        if let Some(ref inj) = raw_injector {
-                            if info.src_port != 22 && cfg.pkt_cfg.port_matches_desync(info.src_port) {
+                        if !ip.is_fragmented
+                            && ip.frag_off == 0
+                            && info.src_port != 22
+                            && cfg.pkt_cfg.port_matches_desync(info.src_port)
+                            && raw_injector
+                                .as_ref()
+                                .is_some_and(|inj| inj.supports(ip.is_ipv6))
+                        {
+                            if let Some(ref inj) = raw_injector {
                                 if let Some((ilen, is_v6, dst)) = build_desync_inject_packet(
                                     pkt,
                                     ip,
@@ -372,7 +410,11 @@ fn run_worker(
             let payload_slice = &pkt[info.payload_offset..info.payload_offset + info.payload_len];
 
             let desync_reorder_candidate = cfg.pkt_cfg.desync_reorder != 0
-                && raw_injector.is_some()
+                && !ip.is_fragmented
+                && ip.frag_off == 0
+                && raw_injector
+                    .as_ref()
+                    .is_some_and(|inj| inj.supports(ip.is_ipv6))
                 && cfg.pkt_cfg.port_matches_desync(info.dst_key.dst_port)
                 && info.payload_len > 1
                 && (info.tcp_flags & 0x07) == 0;
@@ -396,7 +438,7 @@ fn run_worker(
 
             // L2 Streaming HTTP DFA (supports cross-TCP-segment UA & Keep-Alive).
             let conn_id = view.ct_id.unwrap_or(info.flow_hash);
-            let mut should_reorder = false;
+            let mut can_reorder = false;
 
             let verdict = sessions.with_session(conn_id, now, |dfa| {
                 if let Some(expected_seq) = dfa.next_seq {
@@ -408,19 +450,13 @@ fn run_worker(
                     }
                 }
                 if desync_reorder_candidate {
-                    let skip_retransmit = dfa
-                        .reordered_seq_end
-                        .is_some_and(|end| (info.seq.wrapping_sub(end) as i32) < 0);
-                    if !skip_retransmit
-                        && dfa.desync_bytes < cfg.pkt_cfg.desync_reorder_bytes
-                        && (dfa.desync_pkts as u32) < cfg.pkt_cfg.desync_reorder_packets
-                    {
-                        should_reorder = true;
-                        dfa.desync_pkts = dfa.desync_pkts.saturating_add(1);
-                        dfa.desync_bytes = dfa.desync_bytes.saturating_add(info.payload_len as u32);
-                        dfa.reordered_seq_end =
-                            Some(info.seq.wrapping_add(info.payload_len as u32));
-                    }
+                    // Only decide here; packet budget/state is committed after the raw
+                    // second-half send and first-half truncation both succeed.
+                    can_reorder = !dfa.is_reordered_retransmit(info.seq)
+                        && dfa.desync_reorder_budget_remaining(
+                            cfg.pkt_cfg.desync_reorder_bytes,
+                            cfg.pkt_cfg.desync_reorder_packets,
+                        );
                 }
                 dfa.next_seq = Some(info.seq.wrapping_add(info.payload_len as u32));
                 dfa.feed(payload_slice, &mut spans)
@@ -456,42 +492,68 @@ fn run_worker(
                 stats.ua_rewritten.fetch_add(1, Ordering::Relaxed);
             }
 
-            if should_reorder {
+            let mut did_reorder = false;
+            let mut desync_budget_remaining = false;
+            if can_reorder {
                 if let Some(ref inj) = raw_injector {
-                    if let Some(second) = build_desync_reorder_second_half(
-                        pkt,
-                        info.tcp_offset,
-                        info.payload_offset,
-                        info.payload_len,
-                        &mut reorder_buf,
-                    ) {
-                        match inj.send_packet(
-                            &reorder_buf[..second.pkt_len],
-                            second.is_ipv6,
-                            second.dst_ip,
+                    // Never cut through a User-Agent value: the second half is sent
+                    // out-of-order and may be lost/retransmitted, which would leak the
+                    // original UA bytes if the split landed inside the UA span.
+                    let min_split = spans.iter().map(|s| s.offset + s.len).max().unwrap_or(0);
+                    if let Some(split_point) =
+                        choose_desync_split_point(info.payload_len, min_split)
+                    {
+                        if let Some(second) = build_desync_reorder_second_half(
+                            pkt,
+                            ip,
+                            info.tcp_offset,
+                            info.payload_offset,
+                            info.payload_len,
+                            split_point,
+                            &mut reorder_buf,
                         ) {
-                            Ok(()) => {
-                                if let Some(first_len) = truncate_desync_reorder_first_half(
-                                    pkt,
-                                    info.tcp_offset,
-                                    info.payload_offset,
-                                    info.payload_len,
-                                ) {
-                                    modified_len = Some(first_len);
-                                    stats.desync_reordered.fetch_add(1, Ordering::Relaxed);
+                            match inj.send_packet(
+                                &reorder_buf[..second.pkt_len],
+                                second.is_ipv6,
+                                second.dst_ip,
+                            ) {
+                                Ok(()) => {
+                                    if let Some(first_len) = truncate_desync_reorder_first_half(
+                                        pkt,
+                                        ip,
+                                        info.tcp_offset,
+                                        info.payload_offset,
+                                        info.payload_len,
+                                        split_point,
+                                    ) {
+                                        modified_len = Some(first_len);
+                                        stats.desync_reordered.fetch_add(1, Ordering::Relaxed);
+                                        did_reorder = true;
+                                        desync_budget_remaining =
+                                            sessions.with_session(conn_id, now, |dfa| {
+                                                dfa.commit_desync_reorder(
+                                                    info.seq,
+                                                    info.payload_len,
+                                                    cfg.pkt_cfg.desync_reorder_bytes,
+                                                    cfg.pkt_cfg.desync_reorder_packets,
+                                                )
+                                            });
+                                    }
                                 }
+                                Err(e) if cfg.verbose => {
+                                    eprintln!(
+                                        "[ua2f-core q={queue_num}] desync reorder send failed: {e}"
+                                    );
+                                }
+                                Err(_) => {}
                             }
-                            Err(e) if cfg.verbose => {
-                                eprintln!(
-                                    "[ua2f-core q={queue_num}] desync reorder send failed: {e}"
-                                );
-                            }
-                            Err(_) => {}
                         }
                     }
                 }
             }
 
+            let verdict =
+                resolve_verdict_after_reorder(verdict, did_reorder, desync_budget_remaining);
             let desired_mark = match verdict {
                 FlowVerdict::NotHttp => {
                     l1_cache.insert(info.dst_key, now);
@@ -536,8 +598,14 @@ fn run_worker(
 
 fn main() {
     unsafe {
-        libc::signal(libc::SIGINT, handle_signal as *const () as libc::sighandler_t);
-        libc::signal(libc::SIGTERM, handle_signal as *const () as libc::sighandler_t);
+        libc::signal(
+            libc::SIGINT,
+            handle_signal as *const () as libc::sighandler_t,
+        );
+        libc::signal(
+            libc::SIGTERM,
+            handle_signal as *const () as libc::sighandler_t,
+        );
     }
 
     let cfg = parse_args();
@@ -565,6 +633,15 @@ fn main() {
                 }
                 Err(e) => {
                     eprintln!("[ua2f-core] warning: eBPF fast-path disabled ({e}); falling back to pure NFQUEUE");
+                    if cfg.pkt_cfg.ttl > 0
+                        || cfg.pkt_cfg.ipid_zero != 0
+                        || cfg.pkt_cfg.tcp_ts_clear != 0
+                        || cfg.pkt_cfg.tcp_init_window > 0
+                    {
+                        eprintln!(
+                            "[ua2f-core] warning: L3/L4 rewriting/desync is enabled but eBPF is unavailable; if the firewall has bypass_443=1, set ebpf_enabled=0 and reload the firewall so TCP/443 keeps entering NFQUEUE"
+                        );
+                    }
                     None
                 }
             }
@@ -572,10 +649,21 @@ fn main() {
         _ => None,
     };
 
+    let queue_end = match cfg.queue_start.checked_add(cfg.queue_count - 1) {
+        Some(end) => end,
+        None => {
+            eprintln!(
+                "[ua2f-core] fatal: invalid NFQUEUE range start={} count={} (exceeds 65535)",
+                cfg.queue_start, cfg.queue_count
+            );
+            std::process::exit(1);
+        }
+    };
+
     eprintln!(
         "[ua2f-core] starting on NFQUEUE {}..={} (workers={}, ua_mode={})",
         cfg.queue_start,
-        cfg.queue_start + cfg.queue_count - 1,
+        queue_end,
         cfg.queue_count,
         if cfg.ua_template.is_empty() {
             "repeat-'F'"
@@ -583,6 +671,24 @@ fn main() {
             "custom"
         }
     );
+
+    // Bind every NFQUEUE before spawning any worker. A single failed bind must abort
+    // startup instead of leaving that queue to `bypass`, which would silently leak
+    // unrewritten User-Agent packets.
+    let mut nfq_sockets = Vec::with_capacity(cfg.queue_count as usize);
+    for idx in 0..cfg.queue_count {
+        let qnum = cfg.queue_start + idx;
+        match NfqSocket::open(qnum, cfg.queue_maxlen, 16000) {
+            Ok(sock) => nfq_sockets.push((qnum, sock)),
+            Err(e) => {
+                eprintln!(
+                    "[ua2f-core] fatal: failed to bind NFQUEUE {qnum} (maxlen={}): {e}; aborting to avoid a silently bypassed queue",
+                    cfg.queue_maxlen
+                );
+                std::process::exit(1);
+            }
+        }
+    }
 
     // Conntrack DESTROY event listener + periodic 300s idle session sweeper.
     let ct_sessions = Arc::clone(&sessions);
@@ -622,15 +728,14 @@ fn main() {
 
     // NFQUEUE worker threads.
     let mut workers = Vec::with_capacity(cfg.queue_count as usize);
-    for idx in 0..cfg.queue_count {
-        let qnum = cfg.queue_start + idx;
+    for (qnum, sock) in nfq_sockets {
         let w_cfg = cfg.clone();
         let w_sessions = Arc::clone(&sessions);
         let w_stats = Arc::clone(&stats);
         let h = thread::Builder::new()
             .name(format!("nfq-{qnum}"))
             .stack_size(256 * 1024)
-            .spawn(move || run_worker(qnum, w_cfg, w_sessions, w_stats))
+            .spawn(move || run_worker(qnum, sock, w_cfg, w_sessions, w_stats))
             .expect("failed to spawn nfq worker");
         workers.push(h);
     }
@@ -678,4 +783,49 @@ fn main() {
         stats.ct_destroyed.load(Ordering::Relaxed),
         sessions.len(),
     );
+}
+
+#[cfg(test)]
+mod main_logic_tests {
+    use super::*;
+    use crate::http_dfa::HttpStreamDfa;
+
+    #[test]
+    fn reorder_downgrades_close_offload_and_defers_not_http() {
+        assert_eq!(
+            resolve_verdict_after_reorder(FlowVerdict::HttpCloseOffload, true, false),
+            FlowVerdict::HttpKeepAlive
+        );
+        assert_eq!(
+            resolve_verdict_after_reorder(FlowVerdict::HttpCloseOffload, false, false),
+            FlowVerdict::HttpCloseOffload
+        );
+        assert_eq!(
+            resolve_verdict_after_reorder(FlowVerdict::NotHttp, true, true),
+            FlowVerdict::NeedMore
+        );
+        assert_eq!(
+            resolve_verdict_after_reorder(FlowVerdict::NotHttp, true, false),
+            FlowVerdict::NotHttp
+        );
+        assert_eq!(
+            resolve_verdict_after_reorder(FlowVerdict::NotHttp, false, true),
+            FlowVerdict::NotHttp
+        );
+    }
+
+    #[test]
+    fn dfa_commits_reorder_budget_only_when_called() {
+        let mut dfa = HttpStreamDfa::new();
+        assert!(dfa.desync_reorder_budget_remaining(1500, 8));
+        assert!(!dfa.is_reordered_retransmit(1000));
+        assert_eq!(dfa.desync_pkts, 0);
+        assert_eq!(dfa.desync_bytes, 0);
+
+        assert!(dfa.commit_desync_reorder(1000, 100, 1500, 8));
+        assert_eq!(dfa.desync_pkts, 1);
+        assert_eq!(dfa.desync_bytes, 100);
+        assert!(dfa.is_reordered_retransmit(1050));
+        assert!(!dfa.is_reordered_retransmit(1100));
+    }
 }
