@@ -225,8 +225,8 @@ return view.extend({
 		o = s.taboption('l3_desync', form.Flag, 'desync_inject', _('Enable Desync Inject'), _('Inject low-TTL fake PSH+ACK packet on SYN-ACK to confuse DPI.'));
 		o.default = '0';
 
-		o = s.taboption('l3_desync', form.Value, 'desync_inject_ttl', _('Desync Inject TTL'));
-		o.datatype = 'range(1,64)';
+		o = s.taboption('l3_desync', form.Value, 'desync_inject_ttl', _('Desync Inject TTL'), _('Set 1-8 for the fake packet TTL (0 = auto).'));
+		o.datatype = 'range(0,8)';
 		o.default = '3';
 		o.depends('desync_inject', '1');
 

@@ -19,6 +19,26 @@ if [ -e "$ROOT/scripts/openwrt/99-ua2f-offload.nft" ]; then
 	exit 1
 fi
 
+# The LuCI form range and the init-script validation must agree, otherwise the
+# UI can accept a value that procd/ua2f-core then rejects (or hide a valid one).
+JS_VIEW="$ROOT/openwrt/luci-app-ua2f-rs/htdocs/luci-static/resources/view/ua2f_rs.js"
+JS_TTL_LINE="$(awk "/'desync_inject_ttl'/ { print NR; exit }" "$JS_VIEW")"
+[ -n "$JS_TTL_LINE" ] || {
+	echo "FAIL: desync_inject_ttl option not found in $JS_VIEW" >&2
+	exit 1
+}
+JS_INJECT_TTL_MAX="$(sed -n "$((JS_TTL_LINE + 1)),$((JS_TTL_LINE + 5))p" "$JS_VIEW" |
+	sed -n "s/.*range(0,\([0-9][0-9]*\)).*/\1/p" | head -n 1)"
+INIT_INJECT_TTL_MAX="$(sed -n 's/.*desync_inject_ttl" -gt \([0-9][0-9]*\).*/\1/p' "$INIT_FILE" | head -n 1)"
+[ -n "$JS_INJECT_TTL_MAX" ] || {
+	echo "FAIL: could not extract desync_inject_ttl range(0,N) from $JS_VIEW" >&2
+	exit 1
+}
+[ -n "$INIT_INJECT_TTL_MAX" ] || {
+	echo "FAIL: could not extract desync_inject_ttl 0..N bound from $INIT_FILE" >&2
+	exit 1
+}
+
 TMP_ROOT="$(mktemp -d)"
 trap 'rm -rf "$TMP_ROOT"' EXIT
 
@@ -40,10 +60,23 @@ assert_contains() {
 	esac
 }
 
+# Guard against LuCI/init drift: both must describe the same 0..N range.
+assert_eq "$JS_INJECT_TTL_MAX" "$INIT_INJECT_TTL_MAX" \
+	"LuCI desync_inject_ttl range(0,N) must match ua2f-rs.init validation 0..N"
+
 assert_not_contains() {
 	case "$1" in
 		*"$2"*) fail "expected output NOT to contain '$2' (${3:-assertion}); got: $1" ;;
 	esac
+}
+
+assert_rejects_start_and_reload() {
+	if start_service; then
+		fail "start_service accepted $1"
+	fi
+	if reload_fw; then
+		fail "reload_fw accepted $1"
+	fi
 }
 
 setup_sandbox() {
@@ -75,6 +108,7 @@ setup_sandbox() {
 	MOCK_NFT_HW_FAIL=0
 	MOCK_NFT_SW_FAIL=0
 	MOCK_NFT_ALL_FAIL=0
+	MOCK_NFT_DELETE_FAIL=0
 	MOCK_WAN_ROUTE="default via 100.64.0.1 dev pppoe-wan"
 
 	UCI_enabled=1
@@ -179,6 +213,7 @@ nft() {
 	fi
 
 	if [ "${1:-}" = "delete" ] && [ "${2:-}" = "rule" ] && [ "${3:-}" = "inet" ] && [ "${4:-}" = "fw4" ] && [ "${5:-}" = "forward" ] && [ "${6:-}" = "handle" ]; then
+		[ "$MOCK_NFT_DELETE_FAIL" -eq 0 ] || return 1
 		local target_h="${7:-}"
 		local tmp="$SANDBOX/fw4_chain.tmp"
 		awk -v h="$target_h" '$NF != h { print }' "$FW4_CHAIN" > "$tmp"
@@ -407,17 +442,24 @@ UCI_desync_inject_ttl=3
 UCI_desync_ports="80,443"
 UCI_flow_offload="auto"
 start_service
+RUNTIME_NFT_CONTENT="$(cat "$SANDBOX/loaded_ua2f_rs.nft")"
 assert_not_contains "$(cat "$FW4_CHAIN")" "ua2f-rs-ft" "ttl/ipid_zero auto-downgrades flow_offload to none"
-assert_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "meta mark 0x200cf counter return" "bypasses desync inject mark"
-assert_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "udp dport 443" "emits QUIC UDP/443 drop rule"
-assert_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "meta l4proto tcp ct direction reply tcp flags & (syn | ack) == (syn | ack) counter queue num 10010-10013 bypass" "emits reply-direction SYN-ACK queue rule for desync_inject"
+assert_contains "$RUNTIME_NFT_CONTENT" "meta mark 0x200cf meta mark set 0 counter return" "clears desync inject skb mark"
+assert_contains "$RUNTIME_NFT_CONTENT" "udp dport 443 counter drop" "emits QUIC UDP/443 drop rule"
+assert_contains "$RUNTIME_NFT_CONTENT" 'oifname "br-lan" fib saddr type != local fib daddr type != local meta l4proto tcp ct direction reply tcp flags & (syn | ack) == (syn | ack) tcp sport != 22 counter queue num 10010-10013 bypass' "emits constrained reply-direction SYN-ACK queue rule for desync_inject"
+assert_not_contains "$RUNTIME_NFT_CONTENT" "tcp sport != { 22, 443 }" "explicit desync_ports 443 keeps reply SYN-ACK rule focused on non-SSH traffic"
 REPLY_SYNACK_LINE="$(awk '/ct direction reply tcp flags/ {print NR; exit}' "$SANDBOX/loaded_ua2f_rs.nft")"
 OIFNAME_LINE="$(awk '/oifname \{/ {print NR; exit}' "$SANDBOX/loaded_ua2f_rs.nft")"
+INTRANET_LINE="$(awk '/ip6 daddr \{ ::1\/128/ {print NR; exit}' "$SANDBOX/loaded_ua2f_rs.nft")"
 ORIG_QUEUE_LINE="$(awk '/ct direction original counter queue num/ {print NR; exit}' "$SANDBOX/loaded_ua2f_rs.nft")"
 if [ -z "$REPLY_SYNACK_LINE" ] || [ -z "$OIFNAME_LINE" ] || [ "$REPLY_SYNACK_LINE" -ge "$OIFNAME_LINE" ] || [ "$REPLY_SYNACK_LINE" -ge "$ORIG_QUEUE_LINE" ]; then
 	fail "reply-direction SYN-ACK queue rule must precede oifname and original-direction queue rules"
 fi
-assert_not_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "tcp dport 443 return" "desync_reorder on port 443 suppresses bypass_443"
+BLOCK_QUIC_LINE="$(awk '/meta l4proto udp udp dport 443 counter drop/ {print NR; exit}' "$SANDBOX/loaded_ua2f_rs.nft")"
+if [ -z "$BLOCK_QUIC_LINE" ] || [ -z "$OIFNAME_LINE" ] || [ -z "$INTRANET_LINE" ] || [ -z "$ORIG_QUEUE_LINE" ] || [ "$BLOCK_QUIC_LINE" -le "$OIFNAME_LINE" ] || [ "$BLOCK_QUIC_LINE" -le "$INTRANET_LINE" ] || [ "$BLOCK_QUIC_LINE" -ge "$ORIG_QUEUE_LINE" ]; then
+	fail "block_quic UDP/443 drop must follow oifname/bypass_intranet and precede the original-direction queue"
+fi
+assert_not_contains "$RUNTIME_NFT_CONTENT" "tcp dport 443 return" "desync_reorder on port 443 suppresses bypass_443"
 assert_contains "$(cat "$PROCD_CMD_FILE")" "--ttl" "procd passes --ttl"
 assert_contains "$(cat "$PROCD_CMD_FILE")" "--desync-reorder" "procd passes --desync-reorder"
 
@@ -433,7 +475,7 @@ assert_not_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "udp dport 443" "dire
 # --- Test 10: bypass_443 suppression matrix (#8) ---
 # 10a: desync_reorder=1 + empty desync_ports (all ports) suppresses bypass_443
 setup_sandbox "bypass443_all_ports"
-touch "$UA2F_EBPF_OBJ"
+printf '\177ELF' > "$UA2F_EBPF_OBJ"
 UCI_desync_reorder=1
 UCI_desync_ports=""
 UCI_bypass_443=1
@@ -442,7 +484,7 @@ assert_not_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "tcp dport 443 return
 
 # 10b: desync_reorder=1 + desync_ports='80' (no 443) with eBPF active keeps bypass_443
 setup_sandbox "bypass443_port80_only"
-touch "$UA2F_EBPF_OBJ"
+printf '\177ELF' > "$UA2F_EBPF_OBJ"
 UCI_desync_reorder=1
 UCI_desync_ports="80"
 UCI_bypass_443=1
@@ -469,14 +511,125 @@ assert_not_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "tcp dport 443 return
 
 # 10e: ebpf_enabled=1 WITH eBPF ELF binary + ttl=64 keeps bypass_443 (eBPF handles TTL)
 setup_sandbox "bypass443_ebpf_ttl"
-touch "$UA2F_EBPF_OBJ"
+printf '\177ELF' > "$UA2F_EBPF_OBJ"
 UCI_ebpf_enabled=1
 UCI_ttl=64
 UCI_bypass_443=1
 start_service
 assert_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "tcp dport 443 return" "active eBPF with ttl=64 keeps bypass_443"
+assert_contains "$(cat "$PROCD_CMD_FILE")" "--ebpf $UA2F_EBPF_OBJ" "non-empty eBPF object is passed as --ebpf"
+assert_contains "$(cat "$PROCD_CMD_FILE")" "--ebpf-dir ingress" "non-empty ingress eBPF object is passed to procd"
 
-# --- Test 11: Shared UCI validation & desync_ports allowlist (#6, #9) ---
+# 10f: an empty eBPF object is not a valid ELF and must suppress bypass_443 under ttl=64
+setup_sandbox "bypass443_empty_ebpf_obj"
+touch "$UA2F_EBPF_OBJ"
+UCI_ebpf_enabled=1
+UCI_ttl=64
+UCI_bypass_443=1
+start_service
+assert_not_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "tcp dport 443 return" "empty eBPF object with ttl=64 suppresses bypass_443"
+assert_not_contains "$(cat "$PROCD_CMD_FILE")" "--ebpf" "empty eBPF object must not be passed to ua2f-core"
+
+# 10g: egress attachment cannot handle ingress TTL, so ttl=64 must suppress bypass_443
+setup_sandbox "bypass443_ebpf_egress"
+printf '\177ELF' > "$UA2F_EBPF_OBJ"
+UCI_ebpf_enabled=1
+UCI_ebpf_dir=egress
+UCI_ttl=64
+UCI_bypass_443=1
+start_service
+assert_not_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "tcp dport 443 return" "egress eBPF with ttl=64 suppresses bypass_443"
+assert_contains "$(cat "$PROCD_CMD_FILE")" "--ebpf-dir egress" "procd still passes the configured eBPF direction"
+
+# 10h: bypass_443=1 without explicit 443 in desync_ports excludes reply SYN-ACKs on 443
+setup_sandbox "desync_inject_skip443"
+UCI_desync_inject=1
+UCI_desync_ports="80"
+UCI_bypass_443=1
+start_service
+INJECT_NFT_CONTENT="$(cat "$SANDBOX/loaded_ua2f_rs.nft")"
+assert_contains "$INJECT_NFT_CONTENT" 'oifname "br-lan" fib saddr type != local fib daddr type != local meta l4proto tcp ct direction reply tcp flags & (syn | ack) == (syn | ack) tcp sport != { 22, 443 } counter queue num 10010-10013 bypass' "reply SYN-ACK injector excludes 443 when bypass_443 is requested"
+assert_contains "$INJECT_NFT_CONTENT" "tcp dport 443 return" "normal original-direction 443 traffic remains bypassed"
+
+# 10i: default (unset) desync_ports with bypass_443=1 also excludes 443 from reply SYN-ACKs
+setup_sandbox "desync_inject_default_skip443"
+UCI_desync_inject=1
+UCI_bypass_443=1
+start_service
+DEFAULT_INJECT_NFT_CONTENT="$(cat "$SANDBOX/loaded_ua2f_rs.nft")"
+assert_contains "$DEFAULT_INJECT_NFT_CONTENT" 'oifname "br-lan" fib saddr type != local fib daddr type != local meta l4proto tcp ct direction reply tcp flags & (syn | ack) == (syn | ack) tcp sport != { 22, 443 } counter queue num 10010-10013 bypass' "default desync_ports excludes 443 from reply SYN-ACK injector when bypass_443=1"
+assert_contains "$DEFAULT_INJECT_NFT_CONTENT" "tcp dport 443 return" "default desync_ports keeps original-direction 443 bypass"
+
+# 10j: bypass_443=0 never excludes 443 from the reply SYN-ACK injector
+setup_sandbox "desync_inject_bypass443_off"
+UCI_desync_inject=1
+UCI_bypass_443=0
+start_service
+NO443_BYPASS_NFT_CONTENT="$(cat "$SANDBOX/loaded_ua2f_rs.nft")"
+assert_contains "$NO443_BYPASS_NFT_CONTENT" 'oifname "br-lan" fib saddr type != local fib daddr type != local meta l4proto tcp ct direction reply tcp flags & (syn | ack) == (syn | ack) tcp sport != 22 counter queue num 10010-10013 bypass' "reply SYN-ACK injector only excludes SSH when bypass_443=0"
+assert_not_contains "$NO443_BYPASS_NFT_CONTENT" "tcp sport != { 22, 443 }" "bypass_443=0 does not suppress reply SYN-ACKs on 443"
+assert_not_contains "$NO443_BYPASS_NFT_CONTENT" "tcp dport 443 return" "bypass_443=0 leaves 443 in the injector path"
+
+# 10k: ebpf_enabled=0 with a non-empty ELF object still suppresses bypass_443 and skips --ebpf
+setup_sandbox "bypass443_ebpf_disabled"
+printf '\177ELF' > "$UA2F_EBPF_OBJ"
+UCI_ebpf_enabled=0
+UCI_ttl=64
+UCI_bypass_443=1
+start_service
+assert_not_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "tcp dport 443 return" "disabled eBPF with ttl=64 suppresses bypass_443"
+assert_not_contains "$(cat "$PROCD_CMD_FILE")" "--ebpf" "disabled eBPF does not pass --ebpf even when the object exists"
+
+# --- Test 11: patch_fw4_flowtable removes every matching unconditional fw4 offload handle ---
+setup_sandbox "fw4_multi_offload"
+printf 'meta l4proto udp flow offload @ft # handle 11\n' >> "$FW4_CHAIN"
+printf 'tcp dport 443 flow offload @ft # handle 12\n' >> "$FW4_CHAIN"
+echo "13" > "$FW4_NEXT_HANDLE_FILE"
+setup_firewall "10010" "10013" "1" "1" "auto" "" "br-lan"
+assert_not_contains "$(cat "$FW4_CHAIN")" "flow offload @ft" "removed every unconditional fw4 offload handle"
+assert_contains "$(cat "$FW4_CHAIN")" "ua2f-rs-ft: offload inspected non-HTTP" "kept ua2f-rs connmark-gated offload rule after bulk cleanup"
+assert_eq "$(grep -c 'nft delete rule inet fw4 forward handle' "$NFT_LOG")" "3" "deleted all three fw4 offload handles"
+
+# --- Test 12: fw4 offload deletion failure rolls back instead of silently succeeding ---
+setup_sandbox "fw4_delete_fail"
+MOCK_NFT_DELETE_FAIL=1
+setup_firewall "10010" "10013" "1" "1" "auto" "" "br-lan"
+[ ! -e "$UA2F_FW4_PATCHED_FLAG" ] || fail "failed fw4 deletion must not leave FW4_PATCHED_FLAG"
+assert_not_contains "$(cat "$FW4_CHAIN")" "ua2f-rs-ft" "fw4 deletion failure rolled back inserted ua2f-rs rules"
+assert_contains "$(cat "$FW4_CHAIN")" "flow offload @ft" "fw4 deletion failure restored fw4 default offload"
+assert_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "flags offload;" "fw4 deletion failure safely fell back to ua2f_rs hardware flowtable"
+assert_contains "$(cat "$LOG_FILE")" "failed to delete fw4 default flow offload rule" "logged fw4 offload deletion failure"
+
+# Multiple unconditional fw4 offload handles must also roll back safely when deletion fails
+setup_sandbox "fw4_multi_delete_fail"
+printf 'meta l4proto udp flow offload @ft # handle 11\n' >> "$FW4_CHAIN"
+printf 'tcp dport 443 flow offload @ft # handle 12\n' >> "$FW4_CHAIN"
+echo "13" > "$FW4_NEXT_HANDLE_FILE"
+MOCK_NFT_DELETE_FAIL=1
+setup_firewall "10010" "10013" "1" "1" "auto" "" "br-lan"
+[ ! -e "$UA2F_FW4_PATCHED_FLAG" ] || fail "multi-handle deletion failure must not leave FW4_PATCHED_FLAG"
+assert_not_contains "$(cat "$FW4_CHAIN")" "ua2f-rs-ft" "multi-handle deletion failure rolled back inserted ua2f-rs rules"
+assert_contains "$(cat "$FW4_CHAIN")" "flow offload @ft" "multi-handle deletion failure restored fw4 default offload"
+assert_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "flags offload;" "multi-handle deletion failure fell back to ua2f_rs hardware flowtable"
+assert_contains "$(cat "$LOG_FILE")" "failed to delete fw4 default flow offload rule" "logged multi-handle fw4 offload deletion failure"
+assert_contains "$(cat "$NFT_LOG")" "nft delete rule inet fw4 forward handle 10" "attempted deleting the first fw4 offload handle before rollback"
+
+# --- Test 13: block_quic excludes UDP/443 from both fw4 and own flowtable offload ---
+setup_sandbox "block_quic_fw4_offload"
+UCI_block_quic=1
+UCI_flow_offload="auto"
+start_service
+assert_contains "$(cat "$FW4_CHAIN")" "meta l4proto udp udp dport != 443 ct state established flow add @ft" "fw4 UDP offload excludes QUIC when block_quic=1"
+assert_not_contains "$(cat "$FW4_CHAIN")" "meta l4proto udp ct state established flow add @ft" "fw4 UDP offload does not offload QUIC"
+
+setup_sandbox "block_quic_own_chain"
+UCI_block_quic=1
+UCI_flow_offload="software"
+start_service
+assert_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "meta l4proto udp udp dport != 443 ct state established flow add @ft counter" "own chain forward UDP offload excludes QUIC when block_quic=1"
+assert_not_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "meta l4proto udp ct state established flow add @ft counter" "own chain forward does not offload QUIC"
+
+# --- Test 14: Shared UCI validation & desync_ports allowlist (#6, #9) ---
 setup_sandbox "uci_validation"
 UCI_ttl=999
 if start_service; then
@@ -500,13 +653,54 @@ if start_service || reload_fw; then
 fi
 UCI_tcp_win=0
 
+UCI_queue_start=00010
+if start_service || reload_fw; then
+	fail "accepted queue_start with leading zero"
+fi
+assert_contains "$(cat "$LOG_FILE")" "invalid non-numeric queue configuration" "logged leading-zero queue_start error"
+UCI_queue_start=999999999999999999999999
+if start_service || reload_fw; then
+	fail "accepted oversized queue_start"
+fi
+UCI_queue_start=10010
+
+UCI_queues=00004
+if start_service; then
+	fail "accepted queues with leading zero"
+fi
+UCI_queues=4
+
+UCI_desync_inject_ttl=9
+if start_service; then
+	fail "start_service accepted desync_inject_ttl=9"
+fi
 UCI_desync_inject_ttl=300
 if start_service; then
 	fail "start_service accepted desync_inject_ttl=300"
 fi
 UCI_desync_inject_ttl=3
 
-for bad_ports in "80,abc" "0,80" "80,65536" "80,81,82,83,84,85,86,87,88" '80; rm -rf /'; do
+UCI_desync_reorder=1
+UCI_desync_reorder_bytes=1048577
+if start_service || reload_fw; then
+	fail "accepted desync_reorder_bytes above 1048576"
+fi
+assert_contains "$(cat "$LOG_FILE")" "invalid desync_reorder_bytes" "logged oversized desync_reorder_bytes"
+UCI_desync_reorder_bytes=1048576
+UCI_desync_reorder_packets=256
+if start_service || reload_fw; then
+	fail "accepted desync_reorder_packets above 255"
+fi
+assert_contains "$(cat "$LOG_FILE")" "invalid desync_reorder_packets" "logged oversized desync_reorder_packets"
+UCI_desync_reorder_packets=255
+start_service
+assert_contains "$(cat "$PROCD_CMD_FILE")" "--desync-reorder-bytes 1048576" "accepted desync_reorder_bytes upper bound"
+assert_contains "$(cat "$PROCD_CMD_FILE")" "--desync-reorder-packets 255" "accepted desync_reorder_packets upper bound"
+UCI_desync_reorder=0
+UCI_desync_reorder_bytes=1500
+UCI_desync_reorder_packets=8
+
+for bad_ports in "80,abc" "0" "0,80" "65536" "80,65536" "80,81,82,83,84,85,86,87,88" '80; rm -rf /' "," "   " " , , "; do
 	UCI_desync_ports="$bad_ports"
 	if start_service || reload_fw; then
 		fail "accepted invalid desync_ports: $bad_ports"
@@ -514,8 +708,115 @@ for bad_ports in "80,abc" "0,80" "80,65536" "80,81,82,83,84,85,86,87,88" '80; rm
 done
 assert_contains "$(cat "$LOG_FILE")" "invalid desync_ports" "logged invalid desync_ports error"
 
-UCI_desync_ports=" 80 , 443 , 80 "
+# Exactly 8 unique ports after deduplication are accepted; 9 unique ports are rejected
+UCI_desync_ports="80,81,82,83,84,85,86,87"
 start_service
-assert_contains "$(cat "$PROCD_CMD_FILE")" "--desync-ports 80,443" "normalized valid desync_ports"
+assert_contains "$(cat "$PROCD_CMD_FILE")" "--desync-ports 80,81,82,83,84,85,86,87" "accepted 8 unique desync ports after dedup"
+UCI_desync_ports="80,80,81,82,83,84,85,86,87,88"
+if start_service || reload_fw; then
+	fail "accepted more than 8 unique desync ports after dedup"
+fi
+assert_contains "$(cat "$LOG_FILE")" "invalid desync_ports" "logged more-than-8 unique desync ports"
+
+# Leading-zero ports are normalized to canonical decimal rather than rejected
+UCI_desync_ports="080,80,0080"
+start_service
+assert_contains "$(cat "$PROCD_CMD_FILE")" "--desync-ports 80" "leading-zero desync ports normalize to 80"
+assert_not_contains "$(cat "$PROCD_CMD_FILE")" "--desync-ports 080" "leading-zero desync ports are not emitted verbatim"
+
+UCI_desync_ports="80,443,80,80,80,80,80,80,80"
+start_service
+assert_contains "$(cat "$PROCD_CMD_FILE")" "--desync-ports 80,443" "deduplicated valid desync_ports"
+assert_not_contains "$(cat "$PROCD_CMD_FILE")" "--desync-ports 80,443,80" "deduplicated ports are not emitted twice"
+
+UCI_bypass_intranet=0
+start_service
+assert_contains "$(cat "$PROCD_CMD_FILE")" "--no-bypass-intranet" "procd passes --no-bypass-intranet when bypass_intranet=0"
+assert_not_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "ip daddr { 10.0.0.0/8" "bypass_intranet=0 omits intranet return rules"
+assert_not_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "ip6 daddr { ::1/128" "bypass_intranet=0 omits IPv6 intranet return rules"
+
+setup_sandbox "bypass_intranet_on"
+UCI_bypass_intranet=1
+start_service
+assert_not_contains "$(cat "$PROCD_CMD_FILE")" "--no-bypass-intranet" "bypass_intranet=1 does not pass --no-bypass-intranet"
+assert_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "ip daddr { 10.0.0.0/8" "bypass_intranet=1 emits IPv4 intranet return rules"
+assert_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "ip6 daddr { ::1/128" "bypass_intranet=1 emits IPv6 intranet return rules"
+
+# --- Test 15: is_uint canonical form & oversized integer rejection matrix ---
+setup_sandbox "uint_boundaries"
+is_uint 0 || fail "is_uint must accept canonical zero"
+is_uint 999999999 || fail "is_uint must accept a 9-digit canonical integer"
+for bad_uint in 00 01 00010 1000000000 999999999999999999999999 ""; do
+	if is_uint "$bad_uint"; then
+		fail "is_uint accepted invalid value '$bad_uint'"
+	fi
+done
+
+for huge in 1000000000 999999999999999999999999; do
+	UCI_ttl="$huge"
+	assert_rejects_start_and_reload "ttl=$huge"
+	UCI_ttl=0
+	UCI_tcp_win="$huge"
+	assert_rejects_start_and_reload "tcp_win=$huge"
+	UCI_tcp_win=0
+	UCI_queue_start="$huge"
+	assert_rejects_start_and_reload "queue_start=$huge"
+	UCI_queue_start=10010
+	UCI_desync_reorder_bytes="$huge"
+	assert_rejects_start_and_reload "desync_reorder_bytes=$huge"
+	UCI_desync_reorder_bytes=1500
+	UCI_desync_reorder_packets="$huge"
+	assert_rejects_start_and_reload "desync_reorder_packets=$huge"
+	UCI_desync_reorder_packets=8
+done
+
+for zeroed in 01 00010; do
+	UCI_ttl="$zeroed"
+	assert_rejects_start_and_reload "ttl=$zeroed"
+	UCI_ttl=0
+	UCI_tcp_win="$zeroed"
+	assert_rejects_start_and_reload "tcp_win=$zeroed"
+	UCI_tcp_win=0
+	UCI_queue_start="$zeroed"
+	assert_rejects_start_and_reload "queue_start=$zeroed"
+	UCI_queue_start=10010
+	UCI_desync_reorder_bytes="$zeroed"
+	assert_rejects_start_and_reload "desync_reorder_bytes=$zeroed"
+	UCI_desync_reorder_bytes=1500
+	UCI_desync_reorder_packets="$zeroed"
+	assert_rejects_start_and_reload "desync_reorder_packets=$zeroed"
+	UCI_desync_reorder_packets=8
+done
+
+# Canonical zero remains valid for every numeric field, including reorder budget zero
+UCI_ttl=0
+UCI_tcp_win=0
+UCI_desync_reorder=1
+UCI_desync_reorder_bytes=0
+UCI_desync_reorder_packets=0
+UCI_desync_inject=1
+UCI_desync_inject_ttl=0
+start_service
+assert_contains "$(cat "$PROCD_CMD_FILE")" "--desync-reorder-bytes 0" "accepts canonical zero desync_reorder_bytes"
+assert_contains "$(cat "$PROCD_CMD_FILE")" "--desync-reorder-packets 0" "accepts canonical zero desync_reorder_packets"
+assert_not_contains "$(cat "$PROCD_CMD_FILE")" "--desync-inject-ttl" "omits --desync-inject-ttl when value is zero"
+
+# --- Test 16: desync_inject_ttl boundary values 0/1/8 valid, 9/255 invalid ---
+setup_sandbox "desync_inject_ttl_bounds"
+UCI_desync_inject=1
+for good_ttl in 0 1 8; do
+	UCI_desync_inject_ttl="$good_ttl"
+	start_service || fail "start_service rejected valid desync_inject_ttl=$good_ttl"
+	if [ "$good_ttl" -eq 0 ]; then
+		assert_not_contains "$(cat "$PROCD_CMD_FILE")" "--desync-inject-ttl" "desync_inject_ttl=0 omits procd flag"
+	else
+		assert_contains "$(cat "$PROCD_CMD_FILE")" "--desync-inject-ttl $good_ttl" "desync_inject_ttl=$good_ttl is passed to procd"
+	fi
+done
+for bad_ttl in 9 255; do
+	UCI_desync_inject_ttl="$bad_ttl"
+	assert_rejects_start_and_reload "desync_inject_ttl=$bad_ttl"
+done
+assert_contains "$(cat "$LOG_FILE")" "invalid desync_inject_ttl" "logged invalid desync_inject_ttl boundary"
 
 echo "[test_openwrt_init] all init & hotplug assertions passed"
