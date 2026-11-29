@@ -3,6 +3,7 @@ mod checksum;
 #[cfg(feature = "ebpf")]
 mod ebpf_loader;
 mod http_dfa;
+mod l3_desync;
 mod netlink;
 mod packet;
 
@@ -19,11 +20,16 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use smallvec::SmallVec;
-use ua2f_common::{ConnMark, DEFAULT_QUEUE_COUNT, DEFAULT_QUEUE_START};
+use ua2f_common::{ConnMark, PacketConfig, DEFAULT_QUEUE_COUNT, DEFAULT_QUEUE_START, DESYNC_MAX_PORTS};
 
 use crate::cache::{NonHttpL1Cache, SessionTable};
 use crate::checksum::update_tcp_checksum_incremental;
-use crate::http_dfa::{fill_ua_replacement, looks_like_http_start, FlowVerdict, UaSpan};
+use crate::http_dfa::{
+    fill_ua_replacement, looks_like_http_start, scan_stateless, FlowVerdict, UaSpan,
+};
+use crate::l3_desync::{
+    apply_desync_reorder, apply_l3_l4_mutations, build_desync_inject_packet, RawInjector,
+};
 use crate::netlink::{ConntrackDestroyListener, NfqSocket};
 use crate::packet::{parse_tcp_packet, TCP_FIN, TCP_RST};
 
@@ -42,6 +48,9 @@ struct RuntimeStats {
     marked_close_offload: StatCounter,
     ua_rewritten: StatCounter,
     ct_destroyed: StatCounter,
+    l3_mutated: StatCounter,
+    desync_reordered: StatCounter,
+    desync_injected: StatCounter,
 }
 
 impl RuntimeStats {
@@ -55,8 +64,27 @@ impl RuntimeStats {
             marked_close_offload: StatCounter::new(0),
             ua_rewritten: StatCounter::new(0),
             ct_destroyed: StatCounter::new(0),
+            l3_mutated: StatCounter::new(0),
+            desync_reordered: StatCounter::new(0),
+            desync_injected: StatCounter::new(0),
         }
     }
+}
+
+fn parse_desync_ports(raw: &str, out: &mut [u16; DESYNC_MAX_PORTS]) -> u8 {
+    let mut len = 0usize;
+    for tok in raw.split(|c: char| c == ',' || c.is_whitespace()) {
+        if tok.is_empty() || len >= DESYNC_MAX_PORTS {
+            continue;
+        }
+        if let Ok(port) = tok.parse::<u16>() {
+            if port > 0 {
+                out[len] = port;
+                len += 1;
+            }
+        }
+    }
+    len as u8
 }
 
 #[derive(Clone)]
@@ -69,6 +97,7 @@ struct Config {
     ebpf_obj: Option<String>,
     ebpf_iface: Option<String>,
     ebpf_dir: String,
+    pkt_cfg: PacketConfig,
 }
 
 fn parse_args() -> Config {
@@ -81,6 +110,13 @@ fn parse_args() -> Config {
         ebpf_obj: None,
         ebpf_iface: None,
         ebpf_dir: "ingress".to_string(),
+        pkt_cfg: PacketConfig {
+            bypass_intranet: 1,
+            desync_reorder_bytes: 1500,
+            desync_reorder_packets: 8,
+            desync_inject_ttl: 3,
+            ..Default::default()
+        },
     };
     let args: Vec<String> = env::args().skip(1).collect();
     let mut i = 0;
@@ -112,6 +148,55 @@ fn parse_args() -> Config {
             }
             "--ebpf-dir" if i + 1 < args.len() => {
                 cfg.ebpf_dir = args[i + 1].clone();
+                i += 2;
+            }
+            "--ttl" if i + 1 < args.len() => {
+                cfg.pkt_cfg.ttl = args[i + 1].parse().unwrap_or(0);
+                i += 2;
+            }
+            "--ipid-zero" => {
+                cfg.pkt_cfg.ipid_zero = 1;
+                i += 1;
+            }
+            "--tcp-ts-clear" => {
+                cfg.pkt_cfg.tcp_ts_clear = 1;
+                i += 1;
+            }
+            "--tcp-win" if i + 1 < args.len() => {
+                cfg.pkt_cfg.tcp_init_window = args[i + 1].parse().unwrap_or(0);
+                i += 2;
+            }
+            "--block-quic" => {
+                cfg.pkt_cfg.block_quic = 1;
+                i += 1;
+            }
+            "--no-bypass-intranet" => {
+                cfg.pkt_cfg.bypass_intranet = 0;
+                i += 1;
+            }
+            "--desync-reorder" => {
+                cfg.pkt_cfg.desync_reorder = 1;
+                i += 1;
+            }
+            "--desync-reorder-bytes" if i + 1 < args.len() => {
+                cfg.pkt_cfg.desync_reorder_bytes = args[i + 1].parse().unwrap_or(1500);
+                i += 2;
+            }
+            "--desync-reorder-packets" if i + 1 < args.len() => {
+                cfg.pkt_cfg.desync_reorder_packets = args[i + 1].parse().unwrap_or(8);
+                i += 2;
+            }
+            "--desync-inject" => {
+                cfg.pkt_cfg.desync_inject = 1;
+                i += 1;
+            }
+            "--desync-inject-ttl" if i + 1 < args.len() => {
+                cfg.pkt_cfg.desync_inject_ttl = args[i + 1].parse().unwrap_or(3);
+                i += 2;
+            }
+            "--desync-ports" if i + 1 < args.len() => {
+                cfg.pkt_cfg.desync_ports_len =
+                    parse_desync_ports(&args[i + 1], &mut cfg.pkt_cfg.desync_ports);
                 i += 2;
             }
             "-v" | "--verbose" => {
@@ -157,21 +242,55 @@ fn run_worker(
 
     let mut l1_cache = NonHttpL1Cache::new();
     let mut spans: SmallVec<[UaSpan; 8]> = SmallVec::new();
-    // Reusable 1 KiB stack buffer for old/new bytes during RFC 1624 checksum update.
     let mut old_tmp = [0u8; 512];
     let mut new_tmp = [0u8; 512];
+    let mut inject_buf = [0u8; 128];
+    let raw_injector = if cfg.pkt_cfg.desync_inject != 0 {
+        Some(RawInjector::open())
+    } else {
+        None
+    };
 
     while !SHUTDOWN.load(Ordering::Relaxed) {
         let res = sock.recv_batch(|buf, view| {
             stats.packets_seen.fetch_add(1, Ordering::Relaxed);
 
             let Some((p_start, p_end)) = view.payload_range else {
-                return (None, false);
+                return (false, None, None);
             };
             let pkt = &mut buf[p_start..p_end];
+            let orig_len = pkt.len();
+
+            // Block QUIC (UDP/443) if routed to NFQUEUE.
+            if cfg.pkt_cfg.block_quic != 0 && orig_len >= 28 && (pkt[0] >> 4) == 4 && pkt[9] == 17 {
+                let ihl = ((pkt[0] & 0x0f) as usize) * 4;
+                if orig_len >= ihl + 8 && u16::from_be_bytes([pkt[ihl + 2], pkt[ihl + 3]]) == 443 {
+                    return (true, None, None);
+                }
+            }
+
+            let l3_res = apply_l3_l4_mutations(pkt, &cfg.pkt_cfg);
+            if l3_res.modified {
+                stats.l3_mutated.fetch_add(1, Ordering::Relaxed);
+            }
+
             let Some(info) = parse_tcp_packet(pkt) else {
-                return (None, false);
+                return (false, None, if l3_res.modified { Some(orig_len) } else { None });
             };
+
+            // Desync Inject: on incoming SYN-ACK, inject low-TTL fake PSH+ACK to confuse DPI.
+            if let Some(ref inj) = raw_injector {
+                if (info.tcp_flags & 0x12) == 0x12 {
+                    if let Some((ilen, is_v6, dst)) =
+                        build_desync_inject_packet(pkt, cfg.pkt_cfg.desync_inject_ttl, &mut inject_buf)
+                    {
+                        if inj.send_packet(&inject_buf[..ilen], is_v6, dst).is_ok() {
+                            stats.desync_injected.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    return (false, None, if l3_res.modified { Some(orig_len) } else { None });
+                }
+            }
 
             // L0 Fast Path: empty TCP payload (SYN / ACK / FIN / RST) -> accept immediately.
             if info.payload_len == 0 {
@@ -179,26 +298,29 @@ fn run_worker(
                 if (info.tcp_flags & (TCP_FIN | TCP_RST)) != 0 {
                     sessions.remove(view.ct_id.unwrap_or(info.flow_hash));
                 }
-                return (None, false);
+                return (false, None, if l3_res.modified { Some(orig_len) } else { None });
             }
 
             // Already classified as NotHttp or CloseOffload -> accept.
             let cur_mark = ConnMark::from_u32(view.ct_mark);
             if cur_mark == ConnMark::NotHttp || cur_mark == ConnMark::HttpCloseOffload {
-                return (None, false);
+                return (false, None, if l3_res.modified { Some(orig_len) } else { None });
             }
 
             let now = Instant::now();
             let payload_slice = &pkt[info.payload_offset..info.payload_offset + info.payload_len];
 
             // L1 Fast Path: thread-local non-HTTP destination cache for unclassified flows.
-            // Guarded by a 2ns HTTP-method-start check so protocol reuse on the same port never leaks.
             if cur_mark == ConnMark::Unclassified {
                 if l1_cache.contains_fresh(&info.dst_key, now) {
                     if !looks_like_http_start(payload_slice) {
                         stats.l1_non_http_hits.fetch_add(1, Ordering::Relaxed);
                         stats.marked_not_http.fetch_add(1, Ordering::Relaxed);
-                        return (Some(ConnMark::NOT_HTTP), false);
+                        return (
+                            false,
+                            Some(ConnMark::NOT_HTTP),
+                            if l3_res.modified { Some(orig_len) } else { None },
+                        );
                     } else {
                         l1_cache.remove(&info.dst_key);
                     }
@@ -207,23 +329,40 @@ fn run_worker(
 
             // L2 Streaming HTTP DFA (supports cross-TCP-segment UA & Keep-Alive).
             let conn_id = view.ct_id.unwrap_or(info.flow_hash);
+            let mut should_reorder = false;
 
             let verdict = sessions.with_session(conn_id, now, |dfa| {
-                // Guard against exact duplicate TCP retransmissions.
                 if let Some(expected_seq) = dfa.next_seq {
                     let diff = info.seq.wrapping_sub(expected_seq) as i32;
                     if diff < 0 && (diff.unsigned_abs() as usize) >= info.payload_len {
-                        // Pure retransmit of already-processed segment: scan statelessly for UA
-                        // if it happens to contain one, without advancing DFA state.
                         spans.clear();
+                        scan_stateless(payload_slice, &mut spans);
                         return FlowVerdict::HttpKeepAlive;
+                    }
+                }
+                if cfg.pkt_cfg.desync_reorder != 0
+                    && cfg.pkt_cfg.port_matches_desync(info.dst_key.dst_port)
+                    && info.payload_len > 1
+                {
+                    let skip_retransmit = dfa
+                        .reordered_seq_end
+                        .is_some_and(|end| (info.seq.wrapping_sub(end) as i32) < 0);
+                    if !skip_retransmit
+                        && dfa.desync_bytes < cfg.pkt_cfg.desync_reorder_bytes
+                        && (dfa.desync_pkts as u32) < cfg.pkt_cfg.desync_reorder_packets
+                    {
+                        should_reorder = true;
+                        dfa.desync_pkts = dfa.desync_pkts.saturating_add(1);
+                        dfa.desync_bytes = dfa.desync_bytes.saturating_add(info.payload_len as u32);
+                        let split = info.payload_len / 2;
+                        dfa.reordered_seq_end = Some(info.seq.wrapping_add(split as u32));
                     }
                 }
                 dfa.next_seq = Some(info.seq.wrapping_add(info.payload_len as u32));
                 dfa.feed(payload_slice, &mut spans)
             });
 
-            let mut modified = false;
+            let mut modified_len = if l3_res.modified { Some(orig_len) } else { None };
             if !spans.is_empty() {
                 for span in &spans {
                     let abs_start = info.payload_offset + span.offset;
@@ -249,13 +388,19 @@ fn run_worker(
                         done += chunk_len;
                     }
                 }
-                modified = true;
+                modified_len = Some(orig_len);
                 stats.ua_rewritten.fetch_add(1, Ordering::Relaxed);
-                if cfg.verbose {
-                    eprintln!(
-                        "[ua2f-core q={queue_num}] rewrote UA (ct_id={conn_id}, spans={}, verdict={verdict:?})",
-                        spans.len()
-                    );
+            }
+
+            if should_reorder {
+                if let Some((new_len, _)) = apply_desync_reorder(
+                    pkt,
+                    info.tcp_offset,
+                    info.payload_offset,
+                    info.payload_len,
+                ) {
+                    modified_len = Some(new_len);
+                    stats.desync_reordered.fetch_add(1, Ordering::Relaxed);
                 }
             }
 
@@ -265,9 +410,6 @@ fn run_worker(
                     sessions.remove(conn_id);
                     if cur_mark != ConnMark::NotHttp {
                         stats.marked_not_http.fetch_add(1, Ordering::Relaxed);
-                        if cfg.verbose {
-                            eprintln!("[ua2f-core q={queue_num}] ct_id={conn_id} -> mark=43 (NotHttp)");
-                        }
                         Some(ConnMark::NOT_HTTP)
                     } else {
                         None
@@ -276,9 +418,6 @@ fn run_worker(
                 FlowVerdict::HttpKeepAlive => {
                     if cur_mark != ConnMark::HttpKeepAlive {
                         stats.marked_keepalive.fetch_add(1, Ordering::Relaxed);
-                        if cfg.verbose {
-                            eprintln!("[ua2f-core q={queue_num}] ct_id={conn_id} -> mark=44 (HttpKeepAlive)");
-                        }
                         Some(ConnMark::HTTP_KEEPALIVE)
                     } else {
                         None
@@ -288,9 +427,6 @@ fn run_worker(
                     sessions.remove(conn_id);
                     if cur_mark != ConnMark::HttpCloseOffload {
                         stats.marked_close_offload.fetch_add(1, Ordering::Relaxed);
-                        if cfg.verbose {
-                            eprintln!("[ua2f-core q={queue_num}] ct_id={conn_id} -> mark=45 (HttpCloseOffload)");
-                        }
                         Some(ConnMark::HTTP_CLOSE_OFFLOAD)
                     } else {
                         None
@@ -299,7 +435,7 @@ fn run_worker(
                 FlowVerdict::NeedMore => None,
             };
 
-            (desired_mark, modified)
+            (false, desired_mark, modified_len)
         });
 
         if let Err(e) = res {

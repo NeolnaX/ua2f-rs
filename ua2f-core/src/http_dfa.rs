@@ -157,6 +157,14 @@ pub struct HttpStreamDfa {
     confirmed_http: bool,
     /// Optional TCP sequence tracker to ignore duplicate retransmissions.
     pub next_seq: Option<u32>,
+    pub reordered_seq_end: Option<u32>,
+    pub desync_pkts: u8,
+    pub desync_bytes: u32,
+}
+
+pub fn scan_stateless(payload: &[u8], spans: &mut SmallVec<[UaSpan; 8]>) {
+    let mut dfa = HttpStreamDfa::new();
+    let _ = dfa.feed(payload, spans);
 }
 
 impl Default for HttpStreamDfa {
@@ -190,6 +198,9 @@ impl HttpStreamDfa {
             chunk_rem: 0,
             confirmed_http: false,
             next_seq: None,
+            reordered_seq_end: None,
+            desync_pkts: 0,
+            desync_bytes: 0,
         }
     }
 

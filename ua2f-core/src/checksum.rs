@@ -67,6 +67,90 @@ pub fn update_tcp_checksum_incremental(
     packet[tcp_offset + 17] = bytes[1];
 }
 
+/// RFC 1624 incremental IPv4 header checksum update for a 16-bit aligned field.
+pub fn update_ipv4_checksum_u16(iph: &mut [u8], old_word: u16, new_word: u16) {
+    if iph.len() < 12 || old_word == new_word {
+        return;
+    }
+    let old_csum = u16::from_be_bytes([iph[10], iph[11]]);
+    let mut sum = (!old_csum) as u32 + (!old_word) as u32 + new_word as u32;
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    let mut new_csum = !(sum as u16);
+    if new_csum == 0xffff {
+        new_csum = 0x0000;
+    }
+    let bytes = new_csum.to_be_bytes();
+    iph[10] = bytes[0];
+    iph[11] = bytes[1];
+}
+
+pub fn compute_ipv4_header_checksum(iph: &[u8]) -> u16 {
+    let mut sum: u32 = 0;
+    let mut i = 0;
+    while i + 1 < iph.len() {
+        let w = if i == 10 {
+            0u16
+        } else {
+            u16::from_be_bytes([iph[i], iph[i + 1]])
+        };
+        sum += w as u32;
+        i += 2;
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    let c = !(sum as u16);
+    if c == 0xffff { 0 } else { c }
+}
+
+pub fn compute_tcp_checksum_ipv4(src: [u8; 4], dst: [u8; 4], tcp_seg: &[u8]) -> u16 {
+    let mut sum: u32 = 0;
+    sum += u16::from_be_bytes([src[0], src[1]]) as u32;
+    sum += u16::from_be_bytes([src[2], src[3]]) as u32;
+    sum += u16::from_be_bytes([dst[0], dst[1]]) as u32;
+    sum += u16::from_be_bytes([dst[2], dst[3]]) as u32;
+    sum += 6u32;
+    sum += tcp_seg.len() as u32;
+    finish_tcp_checksum(sum, tcp_seg)
+}
+
+pub fn compute_tcp_checksum_ipv6(src: &[u8; 16], dst: &[u8; 16], tcp_seg: &[u8]) -> u16 {
+    let mut sum: u32 = 0;
+    for pair in src.chunks_exact(2) {
+        sum += u16::from_be_bytes([pair[0], pair[1]]) as u32;
+    }
+    for pair in dst.chunks_exact(2) {
+        sum += u16::from_be_bytes([pair[0], pair[1]]) as u32;
+    }
+    sum += (tcp_seg.len() as u32) >> 16;
+    sum += (tcp_seg.len() as u32) & 0xffff;
+    sum += 6u32;
+    finish_tcp_checksum(sum, tcp_seg)
+}
+
+fn finish_tcp_checksum(mut sum: u32, tcp_seg: &[u8]) -> u16 {
+    let mut i = 0;
+    while i + 1 < tcp_seg.len() {
+        let w = if i == 16 {
+            0u16
+        } else {
+            u16::from_be_bytes([tcp_seg[i], tcp_seg[i + 1]])
+        };
+        sum += w as u32;
+        i += 2;
+    }
+    if i < tcp_seg.len() {
+        sum += ((tcp_seg[i] as u16) << 8) as u32;
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    let c = !(sum as u16);
+    if c == 0xffff { 0 } else { c }
+}
+
 #[cfg(test)]
 fn full_tcp_checksum_ipv4(src: [u8; 4], dst: [u8; 4], tcp_seg: &[u8]) -> u16 {
     let mut sum: u32 = 0;

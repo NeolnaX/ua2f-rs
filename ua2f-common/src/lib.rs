@@ -41,12 +41,52 @@ impl ConnMark {
 pub const DEFAULT_QUEUE_START: u16 = 10010;
 pub const DEFAULT_QUEUE_COUNT: u16 = 4;
 pub const MAX_UA_TEMPLATE_LEN: usize = 256;
+pub const DESYNC_MAX_PORTS: usize = 8;
+pub const DESYNC_INJECT_SO_MARK: u32 = 0x200cf;
+pub const MIN_REWRITE_TTL: u8 = 10;
 
 /// Packet skb->mark values set by `ua2f-ebpf` TC fast-path to tell nftables that
 /// User-Agent rewriting already completed in-kernel and NFQUEUE can be bypassed.
 pub const EBPF_SKB_MARK_HTTP_KEEPALIVE: u32 = 0x2002c;
 pub const EBPF_SKB_MARK_HTTP_CLOSE: u32 = 0x2002d;
 pub const EBPF_SKB_MARK_BYPASS_EMPTY: u32 = 0x2002e;
+
+/// Shared L3/L4 anti-detection and DPI desync configuration between `ua2f-core` and `ua2f-ebpf`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PacketConfig {
+    pub ttl: u8,
+    pub ipid_zero: u8,
+    pub tcp_ts_clear: u8,
+    pub bypass_intranet: u8,
+    pub tcp_init_window: u16,
+    pub block_quic: u8,
+    pub desync_reorder: u8,
+    pub desync_reorder_bytes: u32,
+    pub desync_reorder_packets: u32,
+    pub desync_inject: u8,
+    pub desync_inject_ttl: u8,
+    pub desync_ports_len: u8,
+    pub is_ingress: u8,
+    pub desync_ports: [u16; DESYNC_MAX_PORTS],
+}
+
+impl PacketConfig {
+    pub fn port_matches_desync(&self, port: u16) -> bool {
+        if self.desync_ports_len == 0 {
+            return true;
+        }
+        let len = (self.desync_ports_len as usize).min(DESYNC_MAX_PORTS);
+        let mut i = 0;
+        while i < len {
+            if self.desync_ports[i] == port {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+}
 
 /// Fixed-size destination endpoint key shared between eBPF and userspace caches.
 #[repr(C)]
@@ -117,11 +157,19 @@ pub struct Stats {
     pub non_http: u64,
     pub http_keepalive: u64,
     pub http_close_offload: u64,
+    pub ttl_rewritten: u64,
+    pub ipid_zeroed: u64,
+    pub tcp_ts_cleared: u64,
+    pub tcp_win_rewritten: u64,
+    pub quic_blocked: u64,
+    pub desync_reordered: u64,
 }
 
 #[cfg(feature = "user")]
 unsafe impl aya::Pod for FlowKey {}
 #[cfg(feature = "user")]
 unsafe impl aya::Pod for UaTemplate {}
+#[cfg(feature = "user")]
+unsafe impl aya::Pod for PacketConfig {}
 #[cfg(feature = "user")]
 unsafe impl aya::Pod for Stats {}

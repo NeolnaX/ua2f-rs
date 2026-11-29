@@ -54,7 +54,8 @@ const NFQA_VERDICT_HDR: u16 = 2;
 const NFQA_PAYLOAD: u16 = 10;
 const NFQA_CT: u16 = 11;
 
-pub const NF_ACCEPT: u32 = 1;
+pub const NF_DROP: u32 = 0;
+const NF_ACCEPT: u32 = 1;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -354,7 +355,7 @@ impl NfqSocket {
     /// Returns `Ok(true)` if data was processed, `Ok(false)` on receive timeout/EINTR.
     pub fn recv_batch<F>(&mut self, mut handler: F) -> io::Result<bool>
     where
-        F: FnMut(&mut [u8], NfqPacketView) -> (Option<u32>, bool),
+        F: FnMut(&mut [u8], NfqPacketView) -> (bool, Option<u32>, Option<usize>),
     {
         let n = unsafe {
             libc::recv(
@@ -396,10 +397,14 @@ impl NfqSocket {
                 if let Some(view) = parse_nfq_packet(&self.recv_buf[offset + 20..offset + nlmsg_len], offset + 20) {
                     let pkt_id = view.packet_id;
                     let payload_range = view.payload_range;
-                    let (new_ct_mark, modified) = handler(&mut self.recv_buf[..], view);
+                    let (drop_pkt, new_ct_mark, modified_len) = handler(&mut self.recv_buf[..], view);
 
-                    let mod_range = if modified { payload_range } else { None };
-                    self.send_verdict(pkt_id, NF_ACCEPT, new_ct_mark, mod_range)?;
+                    let verdict = if drop_pkt { NF_DROP } else { NF_ACCEPT };
+                    let mod_range = match (drop_pkt, payload_range, modified_len) {
+                        (false, Some((s, _)), Some(new_len)) => Some((s, s + new_len)),
+                        _ => None,
+                    };
+                    self.send_verdict(pkt_id, verdict, new_ct_mark, mod_range)?;
                 }
             }
 
