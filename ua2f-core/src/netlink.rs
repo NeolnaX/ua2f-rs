@@ -46,7 +46,6 @@ const NFQNL_CFG_CMD_UNBIND: u8 = 2;
 const NFQNL_COPY_PACKET: u8 = 2;
 
 // NFQUEUE config flags
-const NFQA_CFG_F_FAIL_OPEN: u32 = 1 << 0;
 const NFQA_CFG_F_CONNTRACK: u32 = 1 << 1;
 
 // NFQUEUE packet/verdict attributes (enum nfqnl_attr_type)
@@ -271,7 +270,7 @@ pub struct NfqSocket {
 
 impl NfqSocket {
     pub fn open(queue_num: u16, queue_maxlen: u32, copy_range: u32) -> io::Result<Self> {
-        let fd = open_nf_netlink_socket(512 * 1024)?;
+        let fd = open_nf_netlink_socket(8 * 1024 * 1024)?;
 
         // Set a short receive timeout so worker threads can react cleanly to shutdown signals.
         let tv = libc::timeval {
@@ -338,7 +337,10 @@ impl NfqSocket {
         params[4] = NFQNL_COPY_PACKET;
         b.put_attr(NFQA_CFG_PARAMS, &params);
         b.put_u32_be(NFQA_CFG_QUEUE_MAXLEN, queue_maxlen);
-        let flags = NFQA_CFG_F_FAIL_OPEN | NFQA_CFG_F_CONNTRACK;
+        // Do not set NFQA_CFG_F_FAIL_OPEN: nftables/iptables `--queue-bypass` already
+        // fails open when no daemon is bound, whereas FAIL_OPEN silently leaks unmodified
+        // HTTP User-Agents under multi-gigabit microbursts instead of letting TCP pacing work.
+        let flags = NFQA_CFG_F_CONNTRACK;
         b.put_u32_be(NFQA_CFG_FLAGS, flags);
         b.put_u32_be(NFQA_CFG_MASK, flags);
         let msg = b.finish();

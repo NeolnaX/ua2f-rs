@@ -75,7 +75,7 @@ fn parse_args() -> Config {
     let mut cfg = Config {
         queue_start: DEFAULT_QUEUE_START,
         queue_count: DEFAULT_QUEUE_COUNT,
-        queue_maxlen: 4096,
+        queue_maxlen: 16384,
         ua_template: Vec::new(), // empty => fill with 'F'
         verbose: false,
         ebpf_obj: None,
@@ -95,7 +95,7 @@ fn parse_args() -> Config {
                 i += 2;
             }
             "--maxlen" if i + 1 < args.len() => {
-                cfg.queue_maxlen = args[i + 1].parse().unwrap_or(4096);
+                cfg.queue_maxlen = args[i + 1].parse().unwrap_or(16384);
                 i += 2;
             }
             "-f" | "--ua" if i + 1 < args.len() => {
@@ -177,9 +177,7 @@ fn run_worker(
             if info.payload_len == 0 {
                 stats.empty_payload_fastpath.fetch_add(1, Ordering::Relaxed);
                 if (info.tcp_flags & (TCP_FIN | TCP_RST)) != 0 {
-                    if let Some(cid) = view.ct_id {
-                        sessions.remove(cid);
-                    }
+                    sessions.remove(view.ct_id.unwrap_or(info.flow_hash));
                 }
                 return (None, false);
             }
@@ -208,10 +206,7 @@ fn run_worker(
             }
 
             // L2 Streaming HTTP DFA (supports cross-TCP-segment UA & Keep-Alive).
-            let conn_id = view.ct_id.unwrap_or_else(|| {
-                // Fallback hash if kernel didn't provide CTA_ID
-                info.dst_key.dst_port as u32
-            });
+            let conn_id = view.ct_id.unwrap_or(info.flow_hash);
 
             let verdict = sessions.with_session(conn_id, now, |dfa| {
                 // Guard against exact duplicate TCP retransmissions.

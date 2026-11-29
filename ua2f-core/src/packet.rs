@@ -6,11 +6,22 @@ pub const TCP_RST: u8 = 0x04;
 #[derive(Debug, Clone, Copy)]
 pub struct TcpPacketInfo {
     pub dst_key: FlowKey,
+    pub flow_hash: u32,
     pub tcp_offset: usize,
     pub payload_offset: usize,
     pub payload_len: usize,
     pub seq: u32,
     pub tcp_flags: u8,
+}
+
+#[inline]
+fn hash_flow_bytes(bytes: &[u8]) -> u32 {
+    let mut h: u32 = 0x811c_9dc5;
+    for &b in bytes {
+        h ^= b as u32;
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    if h == 0 { 1 } else { h }
 }
 
 /// Parses a raw IPv4 or IPv6 packet from NFQUEUE (`NFQA_PAYLOAD`) and locates the TCP header & payload.
@@ -56,6 +67,10 @@ fn parse_ipv4_tcp(buf: &[u8]) -> Option<TcpPacketInfo> {
 
     let dst_ip = [buf[16], buf[17], buf[18], buf[19]];
     let dst_port = u16::from_be_bytes([buf[tcp_offset + 2], buf[tcp_offset + 3]]);
+    let mut tuple_bytes = [0u8; 12];
+    tuple_bytes[0..8].copy_from_slice(&buf[12..20]);
+    tuple_bytes[8..12].copy_from_slice(&buf[tcp_offset..tcp_offset + 4]);
+    let flow_hash = hash_flow_bytes(&tuple_bytes);
     let seq = u32::from_be_bytes([
         buf[tcp_offset + 4],
         buf[tcp_offset + 5],
@@ -68,6 +83,7 @@ fn parse_ipv4_tcp(buf: &[u8]) -> Option<TcpPacketInfo> {
 
     Some(TcpPacketInfo {
         dst_key: FlowKey::ipv4(dst_ip, dst_port),
+        flow_hash,
         tcp_offset,
         payload_offset,
         payload_len,
@@ -125,6 +141,10 @@ fn parse_ipv6_tcp(buf: &[u8]) -> Option<TcpPacketInfo> {
     let mut dst_ip = [0u8; 16];
     dst_ip.copy_from_slice(&buf[24..40]);
     let dst_port = u16::from_be_bytes([buf[tcp_offset + 2], buf[tcp_offset + 3]]);
+    let mut tuple_bytes = [0u8; 36];
+    tuple_bytes[0..32].copy_from_slice(&buf[8..40]);
+    tuple_bytes[32..36].copy_from_slice(&buf[tcp_offset..tcp_offset + 4]);
+    let flow_hash = hash_flow_bytes(&tuple_bytes);
     let seq = u32::from_be_bytes([
         buf[tcp_offset + 4],
         buf[tcp_offset + 5],
@@ -137,6 +157,7 @@ fn parse_ipv6_tcp(buf: &[u8]) -> Option<TcpPacketInfo> {
 
     Some(TcpPacketInfo {
         dst_key: FlowKey::ipv6(dst_ip, dst_port),
+        flow_hash,
         tcp_offset,
         payload_offset,
         payload_len,
