@@ -224,4 +224,148 @@ mod tests {
             }
         }
     }
+
+    fn ones_complement_verify(words_bytes: &[u8]) -> u16 {
+        let mut sum: u32 = 0;
+        let mut i = 0;
+        while i + 1 < words_bytes.len() {
+            sum += u16::from_be_bytes([words_bytes[i], words_bytes[i + 1]]) as u32;
+            i += 2;
+        }
+        if i < words_bytes.len() {
+            sum += ((words_bytes[i] as u16) << 8) as u32;
+        }
+        while (sum >> 16) != 0 {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        sum as u16
+    }
+
+    #[test]
+    fn ipv4_header_checksum_known_vector_and_validation() {
+        let mut iph = [
+            0x45, 0x00, 0x00, 0x73, 0x00, 0x00, 0x40, 0x00, 0x40, 0x11, 0x00, 0x00, 0xc0, 0xa8,
+            0x00, 0x01, 0xc0, 0xa8, 0x00, 0xc7,
+        ];
+        let csum = compute_ipv4_header_checksum(&iph);
+        assert_eq!(csum, 0xb861);
+
+        iph[10..12].copy_from_slice(&csum.to_be_bytes());
+        assert_eq!(compute_ipv4_header_checksum(&iph), 0xb861);
+        assert_eq!(ones_complement_verify(&iph), 0xffff);
+    }
+
+    #[test]
+    fn update_ipv4_checksum_u16_matches_full_recompute() {
+        let mut iph = [
+            0x45, 0x00, 0x00, 0x34, 0x12, 0x34, 0x40, 0x00, 0x80, 0x06, 0x00, 0x00, 192, 168, 1,
+            10, 93, 184, 216, 34,
+        ];
+        let init = compute_ipv4_header_checksum(&iph);
+        iph[10..12].copy_from_slice(&init.to_be_bytes());
+
+        // Zero IPID
+        let old_id = u16::from_be_bytes([iph[4], iph[5]]);
+        iph[4..6].copy_from_slice(&[0, 0]);
+        update_ipv4_checksum_u16(&mut iph, old_id, 0);
+        assert_eq!(
+            u16::from_be_bytes([iph[10], iph[11]]),
+            compute_ipv4_header_checksum(&iph)
+        );
+
+        // Rewrite TTL
+        let old_word = u16::from_be_bytes([iph[8], iph[9]]);
+        iph[8] = 64;
+        let new_word = u16::from_be_bytes([iph[8], iph[9]]);
+        update_ipv4_checksum_u16(&mut iph, old_word, new_word);
+        assert_eq!(
+            u16::from_be_bytes([iph[10], iph[11]]),
+            compute_ipv4_header_checksum(&iph)
+        );
+
+        // Carry boundary 0xffff -> 0x0000 and no-op
+        iph[4..6].copy_from_slice(&0xffffu16.to_be_bytes());
+        let c_before = compute_ipv4_header_checksum(&iph);
+        iph[10..12].copy_from_slice(&c_before.to_be_bytes());
+        iph[4..6].copy_from_slice(&[0, 0]);
+        update_ipv4_checksum_u16(&mut iph, 0xffff, 0x0000);
+        assert_eq!(
+            u16::from_be_bytes([iph[10], iph[11]]),
+            compute_ipv4_header_checksum(&iph)
+        );
+
+        let snapshot = iph;
+        update_ipv4_checksum_u16(&mut iph, 0x1234, 0x1234);
+        assert_eq!(iph, snapshot);
+
+        let mut short = [1u8; 8];
+        update_ipv4_checksum_u16(&mut short, 1, 2);
+        assert_eq!(short, [1u8; 8]);
+    }
+
+    #[test]
+    fn compute_tcp_checksum_ipv4_even_and_odd_payloads() {
+        let src = [192, 168, 1, 10];
+        let dst = [93, 184, 216, 34];
+        for payload in [b"GET / HTTP/1.1".as_slice(), b"GET / HTTP/1.1\r".as_slice()] {
+            let mut tcp = vec![0u8; 20 + payload.len()];
+            tcp[0..2].copy_from_slice(&50000u16.to_be_bytes());
+            tcp[2..4].copy_from_slice(&80u16.to_be_bytes());
+            tcp[12] = 0x50;
+            tcp[13] = 0x18;
+            tcp[16..18].copy_from_slice(&[0xaa, 0x55]); // must be ignored
+            tcp[20..].copy_from_slice(payload);
+
+            let csum = compute_tcp_checksum_ipv4(src, dst, &tcp);
+            tcp[16..18].copy_from_slice(&csum.to_be_bytes());
+
+            let mut pseudo_and_tcp = Vec::new();
+            pseudo_and_tcp.extend_from_slice(&src);
+            pseudo_and_tcp.extend_from_slice(&dst);
+            pseudo_and_tcp.extend_from_slice(&[0, 6]);
+            pseudo_and_tcp.extend_from_slice(&(tcp.len() as u16).to_be_bytes());
+            pseudo_and_tcp.extend_from_slice(&tcp);
+            assert_eq!(ones_complement_verify(&pseudo_and_tcp), 0xffff);
+        }
+    }
+
+    #[test]
+    fn compute_tcp_checksum_ipv6_and_incremental_update() {
+        let src = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        let dst = [0x26, 0x06, 0x28, 0x00, 0x02, 0x20, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 0, 2];
+        for payload in [b"HelloWorld".as_slice(), b"HelloWorld!".as_slice()] {
+            let mut pkt = vec![0u8; 40 + 20 + payload.len()];
+            pkt[0] = 0x60;
+            pkt[4..6].copy_from_slice(&((20 + payload.len()) as u16).to_be_bytes());
+            pkt[6] = 6;
+            pkt[7] = 64;
+            pkt[8..24].copy_from_slice(&src);
+            pkt[24..40].copy_from_slice(&dst);
+            pkt[40..42].copy_from_slice(&50000u16.to_be_bytes());
+            pkt[42..44].copy_from_slice(&443u16.to_be_bytes());
+            pkt[52] = 0x50;
+            pkt[53] = 0x18;
+            pkt[60..].copy_from_slice(payload);
+
+            let csum = compute_tcp_checksum_ipv6(&src, &dst, &pkt[40..]);
+            pkt[56..58].copy_from_slice(&csum.to_be_bytes());
+
+            let mut pseudo_and_tcp = Vec::new();
+            pseudo_and_tcp.extend_from_slice(&src);
+            pseudo_and_tcp.extend_from_slice(&dst);
+            pseudo_and_tcp.extend_from_slice(&(pkt[40..].len() as u32).to_be_bytes());
+            pseudo_and_tcp.extend_from_slice(&[0, 0, 0, 6]);
+            pseudo_and_tcp.extend_from_slice(&pkt[40..]);
+            assert_eq!(ones_complement_verify(&pseudo_and_tcp), 0xffff);
+
+            let old_b = pkt[60..65].to_vec();
+            let new_b = b"FFFFF";
+            pkt[60..65].copy_from_slice(new_b);
+            update_tcp_checksum_incremental(&mut pkt, 40, 20, &old_b, new_b);
+            assert_eq!(
+                u16::from_be_bytes([pkt[56], pkt[57]]),
+                compute_tcp_checksum_ipv6(&src, &dst, &pkt[40..])
+            );
+        }
+    }
 }

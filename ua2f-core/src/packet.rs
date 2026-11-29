@@ -170,3 +170,42 @@ fn parse_ipv6_tcp(buf: &[u8]) -> Option<TcpPacketInfo> {
         tcp_flags,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_tcp_packet_extracts_ports_for_v4_and_v6_with_ext() {
+        let mut v4 = [0u8; 44];
+        v4[0] = 0x45;
+        v4[2..4].copy_from_slice(&44u16.to_be_bytes());
+        v4[9] = 6;
+        v4[12..16].copy_from_slice(&[93, 184, 216, 34]);
+        v4[16..20].copy_from_slice(&[192, 168, 1, 10]);
+        v4[20..22].copy_from_slice(&443u16.to_be_bytes());
+        v4[22..24].copy_from_slice(&51234u16.to_be_bytes());
+        v4[32] = 0x50;
+        v4[33] = 0x12;
+        let info4 = parse_tcp_packet(&v4).unwrap();
+        assert_eq!(info4.src_port, 443);
+        assert_eq!(info4.dst_key.dst_port, 51234);
+        assert_eq!(info4.payload_len, 4);
+
+        let mut v6 = [0u8; 72];
+        v6[0] = 0x60;
+        v6[4..6].copy_from_slice(&32u16.to_be_bytes());
+        v6[6] = 60;
+        v6[40] = 6;
+        v6[41] = 0;
+        v6[48..50].copy_from_slice(&80u16.to_be_bytes());
+        v6[50..52].copy_from_slice(&60000u16.to_be_bytes());
+        v6[60] = 0x50;
+        v6[61] = 0x12;
+        let info6 = parse_tcp_packet(&v6).unwrap();
+        assert_eq!(info6.src_port, 80);
+        assert_eq!(info6.dst_key.dst_port, 60000);
+        assert_eq!(info6.tcp_offset, 48);
+        assert_eq!(info6.payload_len, 4);
+    }
+}

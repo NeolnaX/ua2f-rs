@@ -537,8 +537,10 @@ mod tests {
         pkt[4..6].copy_from_slice(&0x1234u16.to_be_bytes());
         pkt[8] = 128;
         pkt[9] = 6;
-        pkt[12..16].copy_from_slice(&[192, 168, 1, 10]);
-        pkt[16..20].copy_from_slice(&[93, 184, 216, 34]);
+        let src = [192, 168, 1, 10];
+        let dst = [93, 184, 216, 34];
+        pkt[12..16].copy_from_slice(&src);
+        pkt[16..20].copy_from_slice(&dst);
         pkt[20..22].copy_from_slice(&50000u16.to_be_bytes());
         pkt[22..24].copy_from_slice(&80u16.to_be_bytes());
         pkt[32] = 0x80;
@@ -549,6 +551,10 @@ mod tests {
         pkt[42] = 8;
         pkt[43] = 10;
         pkt[44..52].copy_from_slice(&[0x11, 0x22, 0x33, 0x44, 0, 0, 0, 0]);
+        let init_ip_csum = compute_ipv4_header_checksum(&pkt[..20]);
+        pkt[10..12].copy_from_slice(&init_ip_csum.to_be_bytes());
+        let init_tcp_csum = compute_tcp_checksum_ipv4(src, dst, &pkt[20..]);
+        pkt[36..38].copy_from_slice(&init_tcp_csum.to_be_bytes());
 
         let pcfg = PacketConfig {
             ttl: 64,
@@ -559,10 +565,22 @@ mod tests {
         };
         let res = apply_l3_l4_mutations(&mut pkt, &pcfg);
         assert!(res.modified);
+        assert!(res.ttl_rewritten);
+        assert!(res.ipid_zeroed);
+        assert!(res.tcp_win_rewritten);
+        assert!(res.tcp_ts_cleared);
         assert_eq!(pkt[8], 64);
         assert_eq!(&pkt[4..6], &[0, 0]);
         assert_eq!(&pkt[34..36], &65535u16.to_be_bytes());
         assert_eq!(&pkt[42..52], &[1u8; 10]);
+        assert_eq!(
+            u16::from_be_bytes([pkt[10], pkt[11]]),
+            compute_ipv4_header_checksum(&pkt[..20])
+        );
+        assert_eq!(
+            u16::from_be_bytes([pkt[36], pkt[37]]),
+            compute_tcp_checksum_ipv4(src, dst, &pkt[20..])
+        );
     }
 
     #[test]
@@ -573,23 +591,52 @@ mod tests {
         pkt[2..4].copy_from_slice(&((40 + payload.len()) as u16).to_be_bytes());
         pkt[8] = 64;
         pkt[9] = 6;
-        pkt[12..16].copy_from_slice(&[192, 168, 1, 10]);
-        pkt[16..20].copy_from_slice(&[93, 184, 216, 34]);
+        let src = [192, 168, 1, 10];
+        let dst = [93, 184, 216, 34];
+        pkt[12..16].copy_from_slice(&src);
+        pkt[16..20].copy_from_slice(&dst);
         pkt[24..28].copy_from_slice(&1000u32.to_be_bytes());
         pkt[32] = 0x50;
         pkt[33] = 0x18;
         pkt[40..].copy_from_slice(payload);
+        let init_ip = compute_ipv4_header_checksum(&pkt[..20]);
+        pkt[10..12].copy_from_slice(&init_ip.to_be_bytes());
+        let init_tcp = compute_tcp_checksum_ipv4(src, dst, &pkt[20..]);
+        pkt[36..38].copy_from_slice(&init_tcp.to_be_bytes());
 
         let mut second_buf = Vec::new();
         let second = build_desync_reorder_second_half(&pkt, 20, 40, payload.len(), &mut second_buf).unwrap();
         let split = payload.len() / 2;
+        assert!(!second.is_ipv6);
+        assert_eq!(&second.dst_ip[..4], &dst);
         assert_eq!(second.pkt_len, 40 + (payload.len() - split));
         assert_eq!(second.second_seq, 1000 + split as u32);
         assert_eq!(u32::from_be_bytes([second_buf[24], second_buf[25], second_buf[26], second_buf[27]]), second.second_seq);
         assert_eq!(&second_buf[40..second.pkt_len], &payload[split..]);
+        assert_eq!(
+            u16::from_be_bytes([second_buf[10], second_buf[11]]),
+            compute_ipv4_header_checksum(&second_buf[..20])
+        );
+        assert_eq!(
+            u16::from_be_bytes([second_buf[36], second_buf[37]]),
+            compute_tcp_checksum_ipv4(src, dst, &second_buf[20..second.pkt_len])
+        );
+
         let first_len = truncate_desync_reorder_first_half(&mut pkt, 20, 40, payload.len()).unwrap();
         assert_eq!(first_len, 40 + split);
+        assert_eq!(u32::from_be_bytes([pkt[24], pkt[25], pkt[26], pkt[27]]), 1000);
         assert_eq!(&pkt[40..first_len], &payload[..split]);
+        assert_eq!(
+            u16::from_be_bytes([pkt[10], pkt[11]]),
+            compute_ipv4_header_checksum(&pkt[..20])
+        );
+        assert_eq!(
+            u16::from_be_bytes([pkt[36], pkt[37]]),
+            compute_tcp_checksum_ipv4(src, dst, &pkt[20..first_len])
+        );
+        let mut reassembled = pkt[40..first_len].to_vec();
+        reassembled.extend_from_slice(&second_buf[40..second.pkt_len]);
+        assert_eq!(reassembled.as_slice(), payload);
     }
 
     #[test]
@@ -599,23 +646,302 @@ mod tests {
         synack[2..4].copy_from_slice(&40u16.to_be_bytes());
         synack[8] = 55;
         synack[9] = 6;
-        synack[12..16].copy_from_slice(&[93, 184, 216, 34]);
-        synack[16..20].copy_from_slice(&[192, 168, 1, 10]);
+        let server_ip = [93, 184, 216, 34];
+        let client_ip = [192, 168, 1, 10];
+        synack[12..16].copy_from_slice(&server_ip);
+        synack[16..20].copy_from_slice(&client_ip);
         synack[20..22].copy_from_slice(&80u16.to_be_bytes());
         synack[22..24].copy_from_slice(&50000u16.to_be_bytes());
         synack[24..28].copy_from_slice(&2000u32.to_be_bytes());
         synack[28..32].copy_from_slice(&1001u32.to_be_bytes());
         synack[32] = 0x50;
         synack[33] = 0x12;
+        let sa_ip_csum = compute_ipv4_header_checksum(&synack[..20]);
+        synack[10..12].copy_from_slice(&sa_ip_csum.to_be_bytes());
+        let sa_tcp_csum = compute_tcp_checksum_ipv4(server_ip, client_ip, &synack[20..]);
+        synack[36..38].copy_from_slice(&sa_tcp_csum.to_be_bytes());
 
         let mut out = [0u8; 128];
         let (len, is_v6, dst) = build_desync_inject_packet(&synack, 3, &mut out).unwrap();
         assert!(!is_v6);
-        assert_eq!(&dst[..4], &[93, 184, 216, 34]);
+        assert_eq!(&dst[..4], &server_ip);
         assert_eq!(out[8], 3);
         assert_eq!(out[33], 0x18);
         assert_eq!(u32::from_be_bytes([out[24], out[25], out[26], out[27]]), 1001);
         assert_eq!(u32::from_be_bytes([out[28], out[29], out[30], out[31]]), 2001);
         assert!(len > 40);
+        assert_eq!(
+            u16::from_be_bytes([out[10], out[11]]),
+            compute_ipv4_header_checksum(&out[..20])
+        );
+        assert_eq!(
+            u16::from_be_bytes([out[36], out[37]]),
+            compute_tcp_checksum_ipv4(client_ip, server_ip, &out[20..len])
+        );
+    }
+
+    #[test]
+    fn l3_mutations_ipv6_rewrites_hop_limit_window_and_clears_ts_with_valid_checksum() {
+        let src = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        let dst = [0x26, 0x06, 0x28, 0x00, 0x02, 0x20, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 0, 2];
+        let mut pkt = [0u8; 40 + 32];
+        pkt[0] = 0x60;
+        pkt[4..6].copy_from_slice(&32u16.to_be_bytes());
+        pkt[6] = 6;
+        pkt[7] = 128;
+        pkt[8..24].copy_from_slice(&src);
+        pkt[24..40].copy_from_slice(&dst);
+        pkt[40..42].copy_from_slice(&50000u16.to_be_bytes());
+        pkt[42..44].copy_from_slice(&443u16.to_be_bytes());
+        pkt[52] = 0x80;
+        pkt[53] = 0x02;
+        pkt[54..56].copy_from_slice(&64240u16.to_be_bytes());
+        pkt[60] = 1;
+        pkt[61] = 1;
+        pkt[62] = 8;
+        pkt[63] = 10;
+        pkt[64..72].copy_from_slice(&[0x11, 0x22, 0x33, 0x44, 0, 0, 0, 0]);
+        let init_csum = compute_tcp_checksum_ipv6(&src, &dst, &pkt[40..]);
+        pkt[56..58].copy_from_slice(&init_csum.to_be_bytes());
+
+        let pcfg = PacketConfig {
+            ttl: 64,
+            ipid_zero: 1,
+            tcp_ts_clear: 1,
+            tcp_init_window: 65535,
+            ..Default::default()
+        };
+        let res = apply_l3_l4_mutations(&mut pkt, &pcfg);
+        assert!(res.modified);
+        assert!(res.ttl_rewritten);
+        assert!(!res.ipid_zeroed);
+        assert!(res.tcp_win_rewritten);
+        assert!(res.tcp_ts_cleared);
+        assert_eq!(pkt[7], 64);
+        assert_eq!(&pkt[54..56], &65535u16.to_be_bytes());
+        assert_eq!(&pkt[62..72], &[1u8; 10]);
+        assert_eq!(
+            u16::from_be_bytes([pkt[56], pkt[57]]),
+            compute_tcp_checksum_ipv6(&src, &dst, &pkt[40..])
+        );
+    }
+
+    #[test]
+    fn desync_reorder_ipv6_splits_payload_updates_lengths_and_checksums() {
+        let src = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        let dst = [0x26, 0x06, 0x28, 0x00, 0x02, 0x20, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 0, 2];
+        let payload = b"GET /ipv6.html HTTP/1.1\r\n";
+        let mut pkt = vec![0u8; 40 + 8 + 20 + payload.len()];
+        pkt[0] = 0x60;
+        pkt[4..6].copy_from_slice(&((8 + 20 + payload.len()) as u16).to_be_bytes());
+        pkt[6] = 60; // Destination Options extension header
+        pkt[7] = 64;
+        pkt[8..24].copy_from_slice(&src);
+        pkt[24..40].copy_from_slice(&dst);
+        pkt[40] = 6; // next = TCP
+        pkt[41] = 0; // 8 bytes
+        let tcp_off = 48;
+        let payload_off = 68;
+        pkt[tcp_off + 4..tcp_off + 8].copy_from_slice(&2000u32.to_be_bytes());
+        pkt[tcp_off + 12] = 0x50;
+        pkt[tcp_off + 13] = 0x18;
+        pkt[payload_off..].copy_from_slice(payload);
+        let init_csum = compute_tcp_checksum_ipv6(&src, &dst, &pkt[tcp_off..]);
+        pkt[tcp_off + 16..tcp_off + 18].copy_from_slice(&init_csum.to_be_bytes());
+
+        let mut second_buf = Vec::new();
+        let second =
+            build_desync_reorder_second_half(&pkt, tcp_off, payload_off, payload.len(), &mut second_buf)
+                .unwrap();
+        let split = payload.len() / 2;
+        assert!(second.is_ipv6);
+        assert_eq!(second.dst_ip, dst);
+        assert_eq!(second.pkt_len, payload_off + (payload.len() - split));
+        assert_eq!(
+            u16::from_be_bytes([second_buf[4], second_buf[5]]),
+            (second.pkt_len - 40) as u16
+        );
+        assert_eq!(
+            u16::from_be_bytes([second_buf[tcp_off + 16], second_buf[tcp_off + 17]]),
+            compute_tcp_checksum_ipv6(&src, &dst, &second_buf[tcp_off..second.pkt_len])
+        );
+
+        let first_len =
+            truncate_desync_reorder_first_half(&mut pkt, tcp_off, payload_off, payload.len())
+                .unwrap();
+        assert_eq!(first_len, payload_off + split);
+        assert_eq!(u16::from_be_bytes([pkt[4], pkt[5]]), (first_len - 40) as u16);
+        assert_eq!(
+            u16::from_be_bytes([pkt[tcp_off + 16], pkt[tcp_off + 17]]),
+            compute_tcp_checksum_ipv6(&src, &dst, &pkt[tcp_off..first_len])
+        );
+        let mut reassembled = pkt[payload_off..first_len].to_vec();
+        reassembled.extend_from_slice(&second_buf[payload_off..second.pkt_len]);
+        assert_eq!(reassembled.as_slice(), payload);
+    }
+
+    #[test]
+    fn desync_inject_ipv6_builds_low_ttl_fake_ack_with_valid_checksum() {
+        let server = [0x26, 0x06, 0x28, 0x00, 0x02, 0x20, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 0, 2];
+        let client = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        let mut synack = [0u8; 60];
+        synack[0] = 0x60;
+        synack[4..6].copy_from_slice(&20u16.to_be_bytes());
+        synack[6] = 6;
+        synack[7] = 55;
+        synack[8..24].copy_from_slice(&server);
+        synack[24..40].copy_from_slice(&client);
+        synack[40..42].copy_from_slice(&443u16.to_be_bytes());
+        synack[42..44].copy_from_slice(&50000u16.to_be_bytes());
+        synack[44..48].copy_from_slice(&3000u32.to_be_bytes());
+        synack[48..52].copy_from_slice(&4001u32.to_be_bytes());
+        synack[52] = 0x50;
+        synack[53] = 0x12;
+
+        let mut out = [0u8; 128];
+        let (len, is_v6, dst) = build_desync_inject_packet(&synack, 4, &mut out).unwrap();
+        assert!(is_v6);
+        assert_eq!(dst, server);
+        assert_eq!(out[7], 4);
+        assert_eq!(out[53], 0x18);
+        assert_eq!(u16::from_be_bytes([out[4], out[5]]), (len - 40) as u16);
+        assert_eq!(u32::from_be_bytes([out[44], out[45], out[46], out[47]]), 4001);
+        assert_eq!(u32::from_be_bytes([out[48], out[49], out[50], out[51]]), 3001);
+        assert_eq!(
+            u16::from_be_bytes([out[56], out[57]]),
+            compute_tcp_checksum_ipv6(&client, &server, &out[40..len])
+        );
+
+        // inject_ttl=0 defaults to 3
+        let (_, _, _) = build_desync_inject_packet(&synack, 0, &mut out).unwrap();
+        assert_eq!(out[7], 3);
+    }
+
+    #[test]
+    fn l3_mutations_guards_skip_low_ttl_non_syn_and_invalid_packets() {
+        let pcfg = PacketConfig {
+            ttl: 64,
+            ipid_zero: 1,
+            tcp_ts_clear: 1,
+            tcp_init_window: 65535,
+            ..Default::default()
+        };
+
+        // Empty / truncated / invalid version
+        assert!(!apply_l3_l4_mutations(&mut [], &pcfg).modified);
+        assert!(!apply_l3_l4_mutations(&mut [0x45; 10], &pcfg).modified);
+        assert!(!apply_l3_l4_mutations(&mut [0x55; 40], &pcfg).modified);
+
+        // IPv4 low TTL (< MIN_REWRITE_TTL) + PSH+ACK (non-SYN)
+        let mut v4_pkt = [0u8; 40];
+        v4_pkt[0] = 0x45;
+        v4_pkt[2..4].copy_from_slice(&40u16.to_be_bytes());
+        v4_pkt[8] = 3; // < MIN_REWRITE_TTL
+        v4_pkt[9] = 6;
+        v4_pkt[32] = 0x50;
+        v4_pkt[33] = 0x18; // PSH+ACK
+        v4_pkt[34..36].copy_from_slice(&1234u16.to_be_bytes());
+        let res_v4 = apply_l3_l4_mutations(&mut v4_pkt, &pcfg);
+        assert!(!res_v4.modified);
+        assert_eq!(v4_pkt[8], 3);
+        assert_eq!(u16::from_be_bytes([v4_pkt[34], v4_pkt[35]]), 1234);
+
+        // IPv6 low Hop Limit (< MIN_REWRITE_TTL) + SYN+ACK (not pure SYN)
+        let mut v6_pkt = [0u8; 60];
+        v6_pkt[0] = 0x60;
+        v6_pkt[4..6].copy_from_slice(&20u16.to_be_bytes());
+        v6_pkt[6] = 6;
+        v6_pkt[7] = 3;
+        v6_pkt[52] = 0x50;
+        v6_pkt[53] = 0x12; // SYN+ACK
+        v6_pkt[54..56].copy_from_slice(&1234u16.to_be_bytes());
+        let res_v6 = apply_l3_l4_mutations(&mut v6_pkt, &pcfg);
+        assert!(!res_v6.modified);
+        assert_eq!(v6_pkt[7], 3);
+        assert_eq!(u16::from_be_bytes([v6_pkt[54], v6_pkt[55]]), 1234);
+
+        // UDP IPv4: TTL & IPID rewritten, valid IPv4 header checksum
+        let mut udp_pkt = [0u8; 28];
+        udp_pkt[0] = 0x45;
+        udp_pkt[2..4].copy_from_slice(&28u16.to_be_bytes());
+        udp_pkt[4..6].copy_from_slice(&0x5678u16.to_be_bytes());
+        udp_pkt[8] = 128;
+        udp_pkt[9] = 17; // UDP
+        let init_ip = compute_ipv4_header_checksum(&udp_pkt[..20]);
+        udp_pkt[10..12].copy_from_slice(&init_ip.to_be_bytes());
+        let res_udp = apply_l3_l4_mutations(&mut udp_pkt, &pcfg);
+        assert!(res_udp.ttl_rewritten && res_udp.ipid_zeroed);
+        assert!(!res_udp.tcp_win_rewritten && !res_udp.tcp_ts_cleared);
+        assert_eq!(
+            u16::from_be_bytes([udp_pkt[10], udp_pkt[11]]),
+            compute_ipv4_header_checksum(&udp_pkt[..20])
+        );
+    }
+
+    #[test]
+    fn desync_reorder_and_inject_negative_guards() {
+        let mut pkt = vec![0u8; 42];
+        pkt[0] = 0x45;
+        pkt[9] = 6;
+        pkt[32] = 0x50;
+        let mut out_vec = Vec::new();
+
+        // FIN, SYN, RST rejected
+        for flags in [0x11u8, 0x02u8, 0x04u8] {
+            pkt[33] = flags;
+            assert!(build_desync_reorder_second_half(&pkt, 20, 40, 2, &mut out_vec).is_none());
+            assert!(truncate_desync_reorder_first_half(&mut pkt, 20, 40, 2).is_none());
+        }
+        // 0-byte and 1-byte payload rejected
+        pkt[33] = 0x18;
+        assert!(build_desync_reorder_second_half(&pkt, 20, 40, 1, &mut out_vec).is_none());
+        assert!(truncate_desync_reorder_first_half(&mut pkt, 20, 40, 1).is_none());
+        assert!(build_desync_reorder_second_half(&pkt, 20, 40, 0, &mut out_vec).is_none());
+
+        // Non-SYN-ACK and non-TCP rejected by build_desync_inject_packet
+        let mut out = [0u8; 128];
+        let mut v4 = [0u8; 40];
+        v4[0] = 0x45;
+        v4[9] = 6;
+        v4[32] = 0x50;
+        for flags in [0x02u8, 0x10u8, 0x18u8, 0x04u8] {
+            v4[33] = flags;
+            assert!(build_desync_inject_packet(&v4, 3, &mut out).is_none());
+        }
+        v4[9] = 17;
+        v4[33] = 0x12;
+        assert!(build_desync_inject_packet(&v4, 3, &mut out).is_none());
+
+        let mut v6 = [0u8; 60];
+        v6[0] = 0x60;
+        v6[6] = 6;
+        v6[52] = 0x50;
+        v6[53] = 0x18; // PSH+ACK, not SYN+ACK
+        assert!(build_desync_inject_packet(&v6, 3, &mut out).is_none());
+    }
+
+    #[test]
+    fn raw_injector_returns_not_connected_when_socket_unavailable() {
+        let inj = RawInjector { fd4: None, fd6: None };
+        let err4 = inj.send_packet(&[0u8; 40], false, [0u8; 16]).unwrap_err();
+        assert_eq!(err4.kind(), io::ErrorKind::NotConnected);
+        let err6 = inj.send_packet(&[0u8; 60], true, [0u8; 16]).unwrap_err();
+        assert_eq!(err6.kind(), io::ErrorKind::NotConnected);
+    }
+
+    #[test]
+    fn is_intranet_dst_classifies_v4_and_v6() {
+        let mut v4_priv = [0u8; 16];
+        v4_priv[..4].copy_from_slice(&[192, 168, 1, 1]);
+        assert!(is_intranet_dst(false, &v4_priv));
+        let mut v4_pub = [0u8; 16];
+        v4_pub[..4].copy_from_slice(&[93, 184, 216, 34]);
+        assert!(!is_intranet_dst(false, &v4_pub));
+
+        let mut v6_loop = [0u8; 16];
+        v6_loop[15] = 1;
+        assert!(is_intranet_dst(true, &v6_loop));
+        let v6_pub = [0x26, 0x06, 0x28, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        assert!(!is_intranet_dst(true, &v6_pub));
     }
 }
