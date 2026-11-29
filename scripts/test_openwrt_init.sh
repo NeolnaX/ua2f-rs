@@ -476,4 +476,46 @@ UCI_bypass_443=1
 start_service
 assert_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "tcp dport 443 return" "active eBPF with ttl=64 keeps bypass_443"
 
+# --- Test 11: Shared UCI validation & desync_ports allowlist (#6, #9) ---
+setup_sandbox "uci_validation"
+UCI_ttl=999
+if start_service; then
+	fail "start_service accepted ttl=999"
+fi
+if reload_fw; then
+	fail "reload_fw accepted ttl=999"
+fi
+[ ! -s "$PROCD_CMD_FILE" ] || fail "invalid ttl must not start procd"
+assert_contains "$(cat "$LOG_FILE")" "invalid ttl '999'" "logged invalid ttl error"
+
+UCI_ttl="abc"
+if start_service; then
+	fail "start_service accepted non-numeric ttl"
+fi
+UCI_ttl=0
+
+UCI_tcp_win=70000
+if start_service || reload_fw; then
+	fail "accepted tcp_win=70000"
+fi
+UCI_tcp_win=0
+
+UCI_desync_inject_ttl=300
+if start_service; then
+	fail "start_service accepted desync_inject_ttl=300"
+fi
+UCI_desync_inject_ttl=3
+
+for bad_ports in "80,abc" "0,80" "80,65536" "80,81,82,83,84,85,86,87,88" '80; rm -rf /'; do
+	UCI_desync_ports="$bad_ports"
+	if start_service || reload_fw; then
+		fail "accepted invalid desync_ports: $bad_ports"
+	fi
+done
+assert_contains "$(cat "$LOG_FILE")" "invalid desync_ports" "logged invalid desync_ports error"
+
+UCI_desync_ports=" 80 , 443 , 80 "
+start_service
+assert_contains "$(cat "$PROCD_CMD_FILE")" "--desync-ports 80,443" "normalized valid desync_ports"
+
 echo "[test_openwrt_init] all init & hotplug assertions passed"
