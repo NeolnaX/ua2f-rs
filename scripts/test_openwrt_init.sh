@@ -77,6 +77,31 @@ setup_sandbox() {
 	MOCK_NFT_ALL_FAIL=0
 	MOCK_WAN_ROUTE="default via 100.64.0.1 dev pppoe-wan"
 
+	UCI_enabled=1
+	UCI_custom_ua=""
+	UCI_queues=4
+	UCI_queue_start=10010
+	UCI_lan_iface="br-lan"
+	UCI_ebpf_enabled=1
+	UCI_ebpf_dir="ingress"
+	UCI_handle_fw=1
+	UCI_bypass_443=1
+	UCI_bypass_intranet=1
+	UCI_flow_offload="auto"
+	UCI_flow_devices=""
+	UCI_verbose=0
+	UCI_ttl=0
+	UCI_ipid_zero=0
+	UCI_tcp_ts_clear=0
+	UCI_tcp_win=0
+	UCI_block_quic=0
+	UCI_desync_reorder=0
+	UCI_desync_reorder_bytes=1500
+	UCI_desync_reorder_packets=8
+	UCI_desync_inject=0
+	UCI_desync_inject_ttl=3
+	UCI_desync_ports=""
+
 	reset_fw4_chain
 
 	# Source init script with overridden env vars
@@ -385,7 +410,70 @@ start_service
 assert_not_contains "$(cat "$FW4_CHAIN")" "ua2f-rs-ft" "ttl/ipid_zero auto-downgrades flow_offload to none"
 assert_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "meta mark 0x200cf counter return" "bypasses desync inject mark"
 assert_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "udp dport 443" "emits QUIC UDP/443 drop rule"
+assert_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "meta l4proto tcp ct direction reply tcp flags & (syn | ack) == (syn | ack) counter queue num 10010-10013 bypass" "emits reply-direction SYN-ACK queue rule for desync_inject"
+REPLY_SYNACK_LINE="$(awk '/ct direction reply tcp flags/ {print NR; exit}' "$SANDBOX/loaded_ua2f_rs.nft")"
+OIFNAME_LINE="$(awk '/oifname \{/ {print NR; exit}' "$SANDBOX/loaded_ua2f_rs.nft")"
+ORIG_QUEUE_LINE="$(awk '/ct direction original counter queue num/ {print NR; exit}' "$SANDBOX/loaded_ua2f_rs.nft")"
+if [ -z "$REPLY_SYNACK_LINE" ] || [ -z "$OIFNAME_LINE" ] || [ "$REPLY_SYNACK_LINE" -ge "$OIFNAME_LINE" ] || [ "$REPLY_SYNACK_LINE" -ge "$ORIG_QUEUE_LINE" ]; then
+	fail "reply-direction SYN-ACK queue rule must precede oifname and original-direction queue rules"
+fi
+assert_not_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "tcp dport 443 return" "desync_reorder on port 443 suppresses bypass_443"
 assert_contains "$(cat "$PROCD_CMD_FILE")" "--ttl" "procd passes --ttl"
 assert_contains "$(cat "$PROCD_CMD_FILE")" "--desync-reorder" "procd passes --desync-reorder"
+
+# --- Test 9: desync_inject=0 omits reply-direction rule & block_quic does not leak ---
+setup_sandbox "desync_off_isolation"
+UCI_block_quic=1
+UCI_desync_inject=0
+start_service
+assert_not_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "ct direction reply" "desync_inject=0 omits reply-direction SYN-ACK rule"
+setup_firewall "10010" "10013" "1" "1" "none" "" "br-lan"
+assert_not_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "udp dport 443" "direct setup_firewall does not inherit stale block_quic"
+
+# --- Test 10: bypass_443 suppression matrix (#8) ---
+# 10a: desync_reorder=1 + empty desync_ports (all ports) suppresses bypass_443
+setup_sandbox "bypass443_all_ports"
+touch "$UA2F_EBPF_OBJ"
+UCI_desync_reorder=1
+UCI_desync_ports=""
+UCI_bypass_443=1
+start_service
+assert_not_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "tcp dport 443 return" "empty desync_ports includes 443 and suppresses bypass_443"
+
+# 10b: desync_reorder=1 + desync_ports='80' (no 443) with eBPF active keeps bypass_443
+setup_sandbox "bypass443_port80_only"
+touch "$UA2F_EBPF_OBJ"
+UCI_desync_reorder=1
+UCI_desync_ports="80"
+UCI_bypass_443=1
+start_service
+assert_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "tcp dport 443 return" "desync_ports='80' keeps bypass_443"
+assert_contains "$(cat "$FW4_CHAIN")" "offload HTTPS" "desync_ports='80' keeps fw4 443 offload"
+
+# 10c: ebpf_enabled=0 + tcp_ts_clear=1 suppresses bypass_443
+setup_sandbox "bypass443_no_ebpf_l3"
+UCI_ebpf_enabled=0
+UCI_tcp_ts_clear=1
+UCI_bypass_443=1
+start_service
+assert_not_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "tcp dport 443 return" "non-eBPF L3/L4 suppresses bypass_443"
+assert_not_contains "$(cat "$FW4_CHAIN")" "offload HTTPS" "non-eBPF L3/L4 suppresses fw4 443 offload"
+
+# 10d: ebpf_enabled=1 without eBPF ELF binary + tcp_win=65535 suppresses bypass_443
+setup_sandbox "bypass443_missing_ebpf_obj"
+UCI_ebpf_enabled=1
+UCI_tcp_win=65535
+UCI_bypass_443=1
+start_service
+assert_not_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "tcp dport 443 return" "missing eBPF binary with tcp_win suppresses bypass_443"
+
+# 10e: ebpf_enabled=1 WITH eBPF ELF binary + ttl=64 keeps bypass_443 (eBPF handles TTL)
+setup_sandbox "bypass443_ebpf_ttl"
+touch "$UA2F_EBPF_OBJ"
+UCI_ebpf_enabled=1
+UCI_ttl=64
+UCI_bypass_443=1
+start_service
+assert_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "tcp dport 443 return" "active eBPF with ttl=64 keeps bypass_443"
 
 echo "[test_openwrt_init] all init & hotplug assertions passed"
