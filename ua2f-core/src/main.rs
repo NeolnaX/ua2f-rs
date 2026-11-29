@@ -28,7 +28,8 @@ use crate::http_dfa::{
     fill_ua_replacement, looks_like_http_start, scan_stateless, FlowVerdict, UaSpan,
 };
 use crate::l3_desync::{
-    apply_desync_reorder, apply_l3_l4_mutations, build_desync_inject_packet, RawInjector,
+    apply_l3_l4_mutations, build_desync_inject_packet, build_desync_reorder_second_half,
+    is_intranet_dst, truncate_desync_reorder_first_half, RawInjector,
 };
 use crate::netlink::{ConntrackDestroyListener, NfqSocket};
 use crate::packet::{parse_tcp_packet, TCP_FIN, TCP_RST};
@@ -245,8 +246,21 @@ fn run_worker(
     let mut old_tmp = [0u8; 512];
     let mut new_tmp = [0u8; 512];
     let mut inject_buf = [0u8; 128];
-    let raw_injector = if cfg.pkt_cfg.desync_inject != 0 {
-        Some(RawInjector::open())
+    let mut reorder_buf = if cfg.pkt_cfg.desync_reorder != 0 {
+        Vec::with_capacity(2048)
+    } else {
+        Vec::new()
+    };
+    let raw_injector = if cfg.pkt_cfg.desync_inject != 0 || cfg.pkt_cfg.desync_reorder != 0 {
+        match RawInjector::open() {
+            Ok(inj) => Some(inj),
+            Err(e) => {
+                eprintln!(
+                    "[ua2f-core q={queue_num}] warning: raw injector unavailable ({e}); desync disabled"
+                );
+                None
+            }
+        }
     } else {
         None
     };
@@ -269,28 +283,50 @@ fn run_worker(
                 }
             }
 
+            let tcp_info = parse_tcp_packet(pkt);
+
+            // Desync Inject: on incoming reply-direction SYN-ACK, inject low-TTL fake PSH+ACK to confuse DPI.
+            if cfg.pkt_cfg.desync_inject != 0 {
+                if let Some(info) = tcp_info {
+                    if (info.tcp_flags & 0x12) == 0x12 {
+                        if let Some(ref inj) = raw_injector {
+                            if info.src_port != 22 && cfg.pkt_cfg.port_matches_desync(info.src_port) {
+                                if let Some((ilen, is_v6, dst)) = build_desync_inject_packet(
+                                    pkt,
+                                    cfg.pkt_cfg.desync_inject_ttl,
+                                    &mut inject_buf,
+                                ) {
+                                    let skip_intranet = cfg.pkt_cfg.bypass_intranet != 0
+                                        && is_intranet_dst(is_v6, &dst);
+                                    if !skip_intranet {
+                                        match inj.send_packet(&inject_buf[..ilen], is_v6, dst) {
+                                            Ok(()) => {
+                                                stats.desync_injected.fetch_add(1, Ordering::Relaxed);
+                                            }
+                                            Err(e) if cfg.verbose => {
+                                                eprintln!(
+                                                    "[ua2f-core q={queue_num}] desync inject failed: {e}"
+                                                );
+                                            }
+                                            Err(_) => {}
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        return (false, None, None);
+                    }
+                }
+            }
+
             let l3_res = apply_l3_l4_mutations(pkt, &cfg.pkt_cfg);
             if l3_res.modified {
                 stats.l3_mutated.fetch_add(1, Ordering::Relaxed);
             }
 
-            let Some(info) = parse_tcp_packet(pkt) else {
+            let Some(info) = tcp_info else {
                 return (false, None, if l3_res.modified { Some(orig_len) } else { None });
             };
-
-            // Desync Inject: on incoming SYN-ACK, inject low-TTL fake PSH+ACK to confuse DPI.
-            if let Some(ref inj) = raw_injector {
-                if (info.tcp_flags & 0x12) == 0x12 {
-                    if let Some((ilen, is_v6, dst)) =
-                        build_desync_inject_packet(pkt, cfg.pkt_cfg.desync_inject_ttl, &mut inject_buf)
-                    {
-                        if inj.send_packet(&inject_buf[..ilen], is_v6, dst).is_ok() {
-                            stats.desync_injected.fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
-                    return (false, None, if l3_res.modified { Some(orig_len) } else { None });
-                }
-            }
 
             // L0 Fast Path: empty TCP payload (SYN / ACK / FIN / RST) -> accept immediately.
             if info.payload_len == 0 {
@@ -310,8 +346,14 @@ fn run_worker(
             let now = Instant::now();
             let payload_slice = &pkt[info.payload_offset..info.payload_offset + info.payload_len];
 
+            let desync_reorder_candidate = cfg.pkt_cfg.desync_reorder != 0
+                && raw_injector.is_some()
+                && cfg.pkt_cfg.port_matches_desync(info.dst_key.dst_port)
+                && info.payload_len > 1
+                && (info.tcp_flags & 0x07) == 0;
+
             // L1 Fast Path: thread-local non-HTTP destination cache for unclassified flows.
-            if cur_mark == ConnMark::Unclassified {
+            if cur_mark == ConnMark::Unclassified && !desync_reorder_candidate {
                 if l1_cache.contains_fresh(&info.dst_key, now) {
                     if !looks_like_http_start(payload_slice) {
                         stats.l1_non_http_hits.fetch_add(1, Ordering::Relaxed);
@@ -340,10 +382,7 @@ fn run_worker(
                         return FlowVerdict::HttpKeepAlive;
                     }
                 }
-                if cfg.pkt_cfg.desync_reorder != 0
-                    && cfg.pkt_cfg.port_matches_desync(info.dst_key.dst_port)
-                    && info.payload_len > 1
-                {
+                if desync_reorder_candidate {
                     let skip_retransmit = dfa
                         .reordered_seq_end
                         .is_some_and(|end| (info.seq.wrapping_sub(end) as i32) < 0);
@@ -354,8 +393,8 @@ fn run_worker(
                         should_reorder = true;
                         dfa.desync_pkts = dfa.desync_pkts.saturating_add(1);
                         dfa.desync_bytes = dfa.desync_bytes.saturating_add(info.payload_len as u32);
-                        let split = info.payload_len / 2;
-                        dfa.reordered_seq_end = Some(info.seq.wrapping_add(split as u32));
+                        dfa.reordered_seq_end =
+                            Some(info.seq.wrapping_add(info.payload_len as u32));
                     }
                 }
                 dfa.next_seq = Some(info.seq.wrapping_add(info.payload_len as u32));
@@ -393,14 +432,38 @@ fn run_worker(
             }
 
             if should_reorder {
-                if let Some((new_len, _)) = apply_desync_reorder(
-                    pkt,
-                    info.tcp_offset,
-                    info.payload_offset,
-                    info.payload_len,
-                ) {
-                    modified_len = Some(new_len);
-                    stats.desync_reordered.fetch_add(1, Ordering::Relaxed);
+                if let Some(ref inj) = raw_injector {
+                    if let Some(second) = build_desync_reorder_second_half(
+                        pkt,
+                        info.tcp_offset,
+                        info.payload_offset,
+                        info.payload_len,
+                        &mut reorder_buf,
+                    ) {
+                        match inj.send_packet(
+                            &reorder_buf[..second.pkt_len],
+                            second.is_ipv6,
+                            second.dst_ip,
+                        ) {
+                            Ok(()) => {
+                                if let Some(first_len) = truncate_desync_reorder_first_half(
+                                    pkt,
+                                    info.tcp_offset,
+                                    info.payload_offset,
+                                    info.payload_len,
+                                ) {
+                                    modified_len = Some(first_len);
+                                    stats.desync_reordered.fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
+                            Err(e) if cfg.verbose => {
+                                eprintln!(
+                                    "[ua2f-core q={queue_num}] desync reorder send failed: {e}"
+                                );
+                            }
+                            Err(_) => {}
+                        }
+                    }
                 }
             }
 

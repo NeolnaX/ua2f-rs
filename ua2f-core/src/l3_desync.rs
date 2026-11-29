@@ -129,35 +129,31 @@ pub fn apply_l3_l4_mutations(pkt: &mut [u8], pcfg: &PacketConfig) -> L3MutationF
     res
 }
 
-pub fn apply_desync_reorder(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReorderSecondHalf {
+    pub pkt_len: usize,
+    pub split_point: usize,
+    pub second_seq: u32,
+    pub is_ipv6: bool,
+    pub dst_ip: [u8; 16],
+}
+
+fn finalize_reordered_packet(
     pkt: &mut [u8],
     tcp_offset: usize,
-    payload_offset: usize,
-    payload_len: usize,
-) -> Option<(usize, u32)> {
-    if payload_len <= 1 || pkt.len() < payload_offset + payload_len || pkt.len() < tcp_offset + 20 {
+    new_pkt_len: usize,
+) -> Option<(bool, [u8; 16])> {
+    if pkt.len() < new_pkt_len || new_pkt_len < tcp_offset + 20 {
         return None;
     }
-    if (pkt[tcp_offset + 13] & 0x01) != 0 {
-        return None; // Do not split FIN packets
-    }
-
-    let split_point = payload_len / 2;
-    let second_len = payload_len - split_point;
-    let old_seq = u32::from_be_bytes([
-        pkt[tcp_offset + 4],
-        pkt[tcp_offset + 5],
-        pkt[tcp_offset + 6],
-        pkt[tcp_offset + 7],
-    ]);
-    let new_seq = old_seq.wrapping_add(split_point as u32);
-
-    pkt.copy_within(payload_offset + split_point..payload_offset + payload_len, payload_offset);
-    let new_pkt_len = payload_offset + second_len;
-    pkt[tcp_offset + 4..tcp_offset + 8].copy_from_slice(&new_seq.to_be_bytes());
-
     match pkt[0] >> 4 {
         4 => {
+            if tcp_offset < 20
+                || ((pkt[0] & 0x0f) as usize) * 4 != tcp_offset
+                || new_pkt_len > u16::MAX as usize
+            {
+                return None;
+            }
             pkt[2..4].copy_from_slice(&(new_pkt_len as u16).to_be_bytes());
             let ip_csum = compute_ipv4_header_checksum(&pkt[..tcp_offset]);
             pkt[10..12].copy_from_slice(&ip_csum.to_be_bytes());
@@ -165,8 +161,14 @@ pub fn apply_desync_reorder(
             let dst = [pkt[16], pkt[17], pkt[18], pkt[19]];
             let tcp_csum = compute_tcp_checksum_ipv4(src, dst, &pkt[tcp_offset..new_pkt_len]);
             pkt[tcp_offset + 16..tcp_offset + 18].copy_from_slice(&tcp_csum.to_be_bytes());
+            let mut dst16 = [0u8; 16];
+            dst16[..4].copy_from_slice(&dst);
+            Some((false, dst16))
         }
         6 => {
+            if tcp_offset < 40 || new_pkt_len - 40 > u16::MAX as usize {
+                return None;
+            }
             let v6_payload_len = (new_pkt_len - 40) as u16;
             pkt[4..6].copy_from_slice(&v6_payload_len.to_be_bytes());
             let mut src = [0u8; 16];
@@ -175,11 +177,101 @@ pub fn apply_desync_reorder(
             dst.copy_from_slice(&pkt[24..40]);
             let tcp_csum = compute_tcp_checksum_ipv6(&src, &dst, &pkt[tcp_offset..new_pkt_len]);
             pkt[tcp_offset + 16..tcp_offset + 18].copy_from_slice(&tcp_csum.to_be_bytes());
+            Some((true, dst))
         }
-        _ => return None,
+        _ => None,
+    }
+}
+
+pub fn build_desync_reorder_second_half(
+    pkt: &[u8],
+    tcp_offset: usize,
+    payload_offset: usize,
+    payload_len: usize,
+    out_buf: &mut Vec<u8>,
+) -> Option<ReorderSecondHalf> {
+    if payload_len <= 1
+        || payload_offset < tcp_offset + 20
+        || pkt.len() < payload_offset + payload_len
+    {
+        return None;
+    }
+    if (pkt[tcp_offset + 13] & 0x07) != 0 {
+        return None; // Do not split FIN, SYN, or RST packets
     }
 
-    Some((new_pkt_len, new_seq))
+    let split_point = payload_len / 2;
+    let second_len = payload_len - split_point;
+    let second_pkt_len = payload_offset + second_len;
+    let old_seq = u32::from_be_bytes([
+        pkt[tcp_offset + 4],
+        pkt[tcp_offset + 5],
+        pkt[tcp_offset + 6],
+        pkt[tcp_offset + 7],
+    ]);
+    let second_seq = old_seq.wrapping_add(split_point as u32);
+
+    out_buf.clear();
+    out_buf.extend_from_slice(&pkt[..payload_offset]);
+    out_buf.extend_from_slice(&pkt[payload_offset + split_point..payload_offset + payload_len]);
+    out_buf[tcp_offset + 4..tcp_offset + 8].copy_from_slice(&second_seq.to_be_bytes());
+
+    let (is_ipv6, dst_ip) =
+        finalize_reordered_packet(&mut out_buf[..second_pkt_len], tcp_offset, second_pkt_len)?;
+
+    Some(ReorderSecondHalf {
+        pkt_len: second_pkt_len,
+        split_point,
+        second_seq,
+        is_ipv6,
+        dst_ip,
+    })
+}
+
+pub fn truncate_desync_reorder_first_half(
+    pkt: &mut [u8],
+    tcp_offset: usize,
+    payload_offset: usize,
+    payload_len: usize,
+) -> Option<usize> {
+    if payload_len <= 1
+        || payload_offset < tcp_offset + 20
+        || pkt.len() < payload_offset + payload_len
+    {
+        return None;
+    }
+    if (pkt[tcp_offset + 13] & 0x07) != 0 {
+        return None; // Do not split FIN, SYN, or RST packets
+    }
+
+    let split_point = payload_len / 2;
+    let first_pkt_len = payload_offset + split_point;
+    finalize_reordered_packet(pkt, tcp_offset, first_pkt_len)?;
+    Some(first_pkt_len)
+}
+
+pub fn is_intranet_dst(is_ipv6: bool, dst: &[u8; 16]) -> bool {
+    if is_ipv6 {
+        let is_loopback = dst[..15].iter().all(|&b| b == 0) && dst[15] == 1;
+        let is_unspecified = dst.iter().all(|&b| b == 0);
+        is_loopback
+            || is_unspecified
+            || (dst[0] & 0xfe) == 0xfc
+            || (dst[0] == 0xfe && (dst[1] & 0xc0) == 0x80)
+            || dst[0] == 0xff
+    } else {
+        let b0 = dst[0];
+        let b1 = dst[1];
+        b0 == 10
+            || b0 == 127
+            || b0 == 0
+            || b0 >= 224
+            || (b0 == 172 && (16..=31).contains(&b1))
+            || (b0 == 192 && b1 == 168)
+            || (b0 == 100 && (64..=127).contains(&b1))
+            || (b0 == 169 && b1 == 254)
+            || (b0 == 198 && (b1 == 18 || b1 == 19))
+    }
 }
 
 pub fn build_desync_inject_packet(
@@ -293,16 +385,38 @@ pub struct RawInjector {
 }
 
 impl RawInjector {
-    pub fn open() -> Self {
-        let fd4 = open_raw_socket(false).ok();
-        let fd6 = open_raw_socket(true).ok();
-        Self { fd4, fd6 }
+    pub fn open() -> io::Result<Self> {
+        let mut err4 = None;
+        let mut err6 = None;
+        let fd4 = match open_raw_socket(false) {
+            Ok(fd) => Some(fd),
+            Err(e) => {
+                eprintln!("[ua2f-core] warning: failed to open IPv4 raw injector socket: {e}");
+                err4 = Some(e);
+                None
+            }
+        };
+        let fd6 = match open_raw_socket(true) {
+            Ok(fd) => Some(fd),
+            Err(e) => {
+                eprintln!("[ua2f-core] warning: failed to open IPv6 raw injector socket: {e}");
+                err6 = Some(e);
+                None
+            }
+        };
+        if fd4.is_none() && fd6.is_none() {
+            return Err(err4.or(err6).expect("both raw sockets failed"));
+        }
+        Ok(Self { fd4, fd6 })
     }
 
     pub fn send_packet(&self, pkt: &[u8], is_ipv6: bool, dst_ip: [u8; 16]) -> io::Result<()> {
         if is_ipv6 {
             let Some(fd) = self.fd6 else {
-                return Ok(());
+                return Err(io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "IPv6 raw injector socket unavailable",
+                ));
             };
             let mut addr: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
             addr.sin6_family = libc::AF_INET6 as libc::sa_family_t;
@@ -317,10 +431,19 @@ impl RawInjector {
                     std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
                 )
             };
-            if n < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+            if n < 0 {
+                Err(io::Error::last_os_error())
+            } else if (n as usize) != pkt.len() {
+                Err(io::Error::new(io::ErrorKind::WriteZero, "short raw packet write"))
+            } else {
+                Ok(())
+            }
         } else {
             let Some(fd) = self.fd4 else {
-                return Ok(());
+                return Err(io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "IPv4 raw injector socket unavailable",
+                ));
             };
             let mut addr: libc::sockaddr_in = unsafe { std::mem::zeroed() };
             addr.sin_family = libc::AF_INET as libc::sa_family_t;
@@ -335,7 +458,13 @@ impl RawInjector {
                     std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
                 )
             };
-            if n < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+            if n < 0 {
+                Err(io::Error::last_os_error())
+            } else if (n as usize) != pkt.len() {
+                Err(io::Error::new(io::ErrorKind::WriteZero, "short raw packet write"))
+            } else {
+                Ok(())
+            }
         }
     }
 }
@@ -353,27 +482,45 @@ impl Drop for RawInjector {
 
 fn open_raw_socket(is_ipv6: bool) -> io::Result<RawFd> {
     let domain = if is_ipv6 { libc::AF_INET6 } else { libc::AF_INET };
-    let fd = unsafe { libc::socket(domain, libc::SOCK_RAW, libc::IPPROTO_RAW) };
+    let fd = unsafe {
+        libc::socket(
+            domain,
+            libc::SOCK_RAW | libc::SOCK_CLOEXEC,
+            libc::IPPROTO_RAW,
+        )
+    };
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
     let one: libc::c_int = 1;
     let mark: u32 = DESYNC_INJECT_SO_MARK;
-    unsafe {
-        let _ = libc::setsockopt(
+    let hdrincl_rc = unsafe {
+        libc::setsockopt(
             fd,
             if is_ipv6 { libc::IPPROTO_IPV6 } else { libc::IPPROTO_IP },
             if is_ipv6 { libc::IPV6_HDRINCL } else { libc::IP_HDRINCL },
             &one as *const _ as *const libc::c_void,
             std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-        );
-        let _ = libc::setsockopt(
+        )
+    };
+    if hdrincl_rc < 0 {
+        let err = io::Error::last_os_error();
+        unsafe { libc::close(fd) };
+        return Err(err);
+    }
+    let mark_rc = unsafe {
+        libc::setsockopt(
             fd,
             libc::SOL_SOCKET,
             libc::SO_MARK,
             &mark as *const _ as *const libc::c_void,
             std::mem::size_of::<u32>() as libc::socklen_t,
-        );
+        )
+    };
+    if mark_rc < 0 {
+        let err = io::Error::last_os_error();
+        unsafe { libc::close(fd) };
+        return Err(err);
     }
     Ok(fd)
 }
@@ -433,12 +580,16 @@ mod tests {
         pkt[33] = 0x18;
         pkt[40..].copy_from_slice(payload);
 
-        let (new_len, seq_end) = apply_desync_reorder(&mut pkt, 20, 40, payload.len()).unwrap();
+        let mut second_buf = Vec::new();
+        let second = build_desync_reorder_second_half(&pkt, 20, 40, payload.len(), &mut second_buf).unwrap();
         let split = payload.len() / 2;
-        assert_eq!(new_len, 40 + (payload.len() - split));
-        assert_eq!(seq_end, 1000 + split as u32);
-        assert_eq!(u32::from_be_bytes([pkt[24], pkt[25], pkt[26], pkt[27]]), seq_end);
-        assert_eq!(&pkt[40..new_len], &payload[split..]);
+        assert_eq!(second.pkt_len, 40 + (payload.len() - split));
+        assert_eq!(second.second_seq, 1000 + split as u32);
+        assert_eq!(u32::from_be_bytes([second_buf[24], second_buf[25], second_buf[26], second_buf[27]]), second.second_seq);
+        assert_eq!(&second_buf[40..second.pkt_len], &payload[split..]);
+        let first_len = truncate_desync_reorder_first_half(&mut pkt, 20, 40, payload.len()).unwrap();
+        assert_eq!(first_len, 40 + split);
+        assert_eq!(&pkt[40..first_len], &payload[..split]);
     }
 
     #[test]

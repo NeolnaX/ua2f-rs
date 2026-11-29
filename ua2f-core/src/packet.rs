@@ -6,6 +6,7 @@ pub const TCP_RST: u8 = 0x04;
 #[derive(Debug, Clone, Copy)]
 pub struct TcpPacketInfo {
     pub dst_key: FlowKey,
+    pub src_port: u16,
     pub flow_hash: u32,
     pub tcp_offset: usize,
     pub payload_offset: usize,
@@ -66,6 +67,7 @@ fn parse_ipv4_tcp(buf: &[u8]) -> Option<TcpPacketInfo> {
     }
 
     let dst_ip = [buf[16], buf[17], buf[18], buf[19]];
+    let src_port = u16::from_be_bytes([buf[tcp_offset], buf[tcp_offset + 1]]);
     let dst_port = u16::from_be_bytes([buf[tcp_offset + 2], buf[tcp_offset + 3]]);
     let mut tuple_bytes = [0u8; 12];
     tuple_bytes[0..8].copy_from_slice(&buf[12..20]);
@@ -83,6 +85,7 @@ fn parse_ipv4_tcp(buf: &[u8]) -> Option<TcpPacketInfo> {
 
     Some(TcpPacketInfo {
         dst_key: FlowKey::ipv4(dst_ip, dst_port),
+        src_port,
         flow_hash,
         tcp_offset,
         payload_offset,
@@ -140,6 +143,7 @@ fn parse_ipv6_tcp(buf: &[u8]) -> Option<TcpPacketInfo> {
 
     let mut dst_ip = [0u8; 16];
     dst_ip.copy_from_slice(&buf[24..40]);
+    let src_port = u16::from_be_bytes([buf[tcp_offset], buf[tcp_offset + 1]]);
     let dst_port = u16::from_be_bytes([buf[tcp_offset + 2], buf[tcp_offset + 3]]);
     let mut tuple_bytes = [0u8; 36];
     tuple_bytes[0..32].copy_from_slice(&buf[8..40]);
@@ -157,6 +161,7 @@ fn parse_ipv6_tcp(buf: &[u8]) -> Option<TcpPacketInfo> {
 
     Some(TcpPacketInfo {
         dst_key: FlowKey::ipv6(dst_ip, dst_port),
+        src_port,
         flow_hash,
         tcp_offset,
         payload_offset,
