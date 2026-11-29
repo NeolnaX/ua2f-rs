@@ -32,7 +32,7 @@ use crate::l3_desync::{
     is_intranet_dst, truncate_desync_reorder_first_half, RawInjector,
 };
 use crate::netlink::{ConntrackDestroyListener, NfqSocket};
-use crate::packet::{parse_tcp_packet, TCP_FIN, TCP_RST};
+use crate::packet::{parse_ip_packet, parse_tcp_from_ip, udp_dst_port, TCP_FIN, TCP_RST};
 
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 
@@ -50,6 +50,11 @@ struct RuntimeStats {
     ua_rewritten: StatCounter,
     ct_destroyed: StatCounter,
     l3_mutated: StatCounter,
+    ttl_rewritten: StatCounter,
+    ipid_zeroed: StatCounter,
+    tcp_ts_cleared: StatCounter,
+    tcp_win_rewritten: StatCounter,
+    quic_blocked: StatCounter,
     desync_reordered: StatCounter,
     desync_injected: StatCounter,
 }
@@ -66,6 +71,11 @@ impl RuntimeStats {
             ua_rewritten: StatCounter::new(0),
             ct_destroyed: StatCounter::new(0),
             l3_mutated: StatCounter::new(0),
+            ttl_rewritten: StatCounter::new(0),
+            ipid_zeroed: StatCounter::new(0),
+            tcp_ts_cleared: StatCounter::new(0),
+            tcp_win_rewritten: StatCounter::new(0),
+            quic_blocked: StatCounter::new(0),
             desync_reordered: StatCounter::new(0),
             desync_injected: StatCounter::new(0),
         }
@@ -275,15 +285,17 @@ fn run_worker(
             let pkt = &mut buf[p_start..p_end];
             let orig_len = pkt.len();
 
+            let Some(ip) = parse_ip_packet(pkt) else {
+                return (false, None, None);
+            };
+
             // Block QUIC (UDP/443) if routed to NFQUEUE.
-            if cfg.pkt_cfg.block_quic != 0 && orig_len >= 28 && (pkt[0] >> 4) == 4 && pkt[9] == 17 {
-                let ihl = ((pkt[0] & 0x0f) as usize) * 4;
-                if orig_len >= ihl + 8 && u16::from_be_bytes([pkt[ihl + 2], pkt[ihl + 3]]) == 443 {
-                    return (true, None, None);
-                }
+            if cfg.pkt_cfg.block_quic != 0 && udp_dst_port(pkt, ip) == Some(443) {
+                stats.quic_blocked.fetch_add(1, Ordering::Relaxed);
+                return (true, None, None);
             }
 
-            let tcp_info = parse_tcp_packet(pkt);
+            let tcp_info = parse_tcp_from_ip(pkt, ip);
 
             // Desync Inject: on incoming reply-direction SYN-ACK, inject low-TTL fake PSH+ACK to confuse DPI.
             if cfg.pkt_cfg.desync_inject != 0 {
@@ -293,6 +305,7 @@ fn run_worker(
                             if info.src_port != 22 && cfg.pkt_cfg.port_matches_desync(info.src_port) {
                                 if let Some((ilen, is_v6, dst)) = build_desync_inject_packet(
                                     pkt,
+                                    ip,
                                     cfg.pkt_cfg.desync_inject_ttl,
                                     &mut inject_buf,
                                 ) {
@@ -319,9 +332,21 @@ fn run_worker(
                 }
             }
 
-            let l3_res = apply_l3_l4_mutations(pkt, &cfg.pkt_cfg);
+            let l3_res = apply_l3_l4_mutations(pkt, ip, &cfg.pkt_cfg);
             if l3_res.modified {
                 stats.l3_mutated.fetch_add(1, Ordering::Relaxed);
+                if l3_res.ttl_rewritten {
+                    stats.ttl_rewritten.fetch_add(1, Ordering::Relaxed);
+                }
+                if l3_res.ipid_zeroed {
+                    stats.ipid_zeroed.fetch_add(1, Ordering::Relaxed);
+                }
+                if l3_res.tcp_ts_cleared {
+                    stats.tcp_ts_cleared.fetch_add(1, Ordering::Relaxed);
+                }
+                if l3_res.tcp_win_rewritten {
+                    stats.tcp_win_rewritten.fetch_add(1, Ordering::Relaxed);
+                }
             }
 
             let Some(info) = tcp_info else {
@@ -619,17 +644,22 @@ fn main() {
     if let Some(ref fp) = ebpf_guard {
         let es = fp.read_stats();
         eprintln!(
-            "[ua2f-core] eBPF TC stats ({} {}): seen={}, ua_rewritten={}, fallback_to_nfq={}",
+            "[ua2f-core] eBPF TC stats ({} {}): seen={}, ua_rewritten={}, fallback_to_nfq={}, ttl_rewritten={}, ipid_zeroed={}, tcp_ts_cleared={}, tcp_win_rewritten={}, quic_blocked={}",
             fp.iface(),
             fp.attach_label(),
             es.packets_seen,
             es.ua_rewritten,
             es.fallback_to_nfq,
+            es.ttl_rewritten,
+            es.ipid_zeroed,
+            es.tcp_ts_cleared,
+            es.tcp_win_rewritten,
+            es.quic_blocked,
         );
     }
 
     eprintln!(
-        "[ua2f-core] shutdown stats: packets={}, l0_empty={}, l1_hits={}, not_http(43)={}, keepalive(44)={}, close_offload(45)={}, ua_rewritten={}, ct_destroyed={}, active_sessions={}",
+        "[ua2f-core] shutdown stats: packets={}, l0_empty={}, l1_hits={}, not_http(43)={}, keepalive(44)={}, close_offload(45)={}, ua_rewritten={}, l3_mutated={}, ttl_rewritten={}, ipid_zeroed={}, tcp_ts_cleared={}, tcp_win_rewritten={}, quic_blocked={}, desync_reordered={}, desync_injected={}, ct_destroyed={}, active_sessions={}",
         stats.packets_seen.load(Ordering::Relaxed),
         stats.empty_payload_fastpath.load(Ordering::Relaxed),
         stats.l1_non_http_hits.load(Ordering::Relaxed),
@@ -637,6 +667,14 @@ fn main() {
         stats.marked_keepalive.load(Ordering::Relaxed),
         stats.marked_close_offload.load(Ordering::Relaxed),
         stats.ua_rewritten.load(Ordering::Relaxed),
+        stats.l3_mutated.load(Ordering::Relaxed),
+        stats.ttl_rewritten.load(Ordering::Relaxed),
+        stats.ipid_zeroed.load(Ordering::Relaxed),
+        stats.tcp_ts_cleared.load(Ordering::Relaxed),
+        stats.tcp_win_rewritten.load(Ordering::Relaxed),
+        stats.quic_blocked.load(Ordering::Relaxed),
+        stats.desync_reordered.load(Ordering::Relaxed),
+        stats.desync_injected.load(Ordering::Relaxed),
         stats.ct_destroyed.load(Ordering::Relaxed),
         sessions.len(),
     );

@@ -6,6 +6,7 @@ use crate::checksum::{
     compute_ipv4_header_checksum, compute_tcp_checksum_ipv4, compute_tcp_checksum_ipv6,
     update_ipv4_checksum_u16, update_tcp_checksum_incremental,
 };
+use crate::packet::{IpPacketInfo, IPPROTO_TCP};
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct L3MutationFlags {
@@ -16,62 +17,54 @@ pub struct L3MutationFlags {
     pub tcp_win_rewritten: bool,
 }
 
-pub fn apply_l3_l4_mutations(pkt: &mut [u8], pcfg: &PacketConfig) -> L3MutationFlags {
+pub fn apply_l3_l4_mutations(
+    pkt: &mut [u8],
+    ip: IpPacketInfo,
+    pcfg: &PacketConfig,
+) -> L3MutationFlags {
     let mut res = L3MutationFlags::default();
-    if pkt.is_empty() {
-        return res;
+    if ip.is_ipv6 {
+        if pkt.len() < 40 {
+            return res;
+        }
+        if pcfg.ttl > 0 {
+            let cur_hop = pkt[7];
+            if cur_hop >= MIN_REWRITE_TTL && cur_hop != pcfg.ttl {
+                pkt[7] = pcfg.ttl;
+                res.modified = true;
+                res.ttl_rewritten = true;
+            }
+        }
+    } else {
+        let ihl = ip.ip_hdr_len;
+        if ihl < 20 || pkt.len() < ihl {
+            return res;
+        }
+        if pcfg.ipid_zero != 0 {
+            let old_id = u16::from_be_bytes([pkt[4], pkt[5]]);
+            if old_id != 0 {
+                pkt[4] = 0;
+                pkt[5] = 0;
+                update_ipv4_checksum_u16(&mut pkt[..ihl], old_id, 0);
+                res.modified = true;
+                res.ipid_zeroed = true;
+            }
+        }
+        if pcfg.ttl > 0 {
+            let cur_ttl = pkt[8];
+            if cur_ttl >= MIN_REWRITE_TTL && cur_ttl != pcfg.ttl {
+                let old_word = u16::from_be_bytes([pkt[8], pkt[9]]);
+                pkt[8] = pcfg.ttl;
+                let new_word = u16::from_be_bytes([pkt[8], pkt[9]]);
+                update_ipv4_checksum_u16(&mut pkt[..ihl], old_word, new_word);
+                res.modified = true;
+                res.ttl_rewritten = true;
+            }
+        }
     }
-    let version = pkt[0] >> 4;
-    let (tcp_offset, is_tcp) = match version {
-        4 => {
-            if pkt.len() < 20 {
-                return res;
-            }
-            let ihl = ((pkt[0] & 0x0f) as usize) * 4;
-            if ihl < 20 || pkt.len() < ihl {
-                return res;
-            }
-            if pcfg.ipid_zero != 0 {
-                let old_id = u16::from_be_bytes([pkt[4], pkt[5]]);
-                if old_id != 0 {
-                    pkt[4] = 0;
-                    pkt[5] = 0;
-                    update_ipv4_checksum_u16(&mut pkt[..ihl], old_id, 0);
-                    res.modified = true;
-                    res.ipid_zeroed = true;
-                }
-            }
-            if pcfg.ttl > 0 {
-                let cur_ttl = pkt[8];
-                if cur_ttl >= MIN_REWRITE_TTL && cur_ttl != pcfg.ttl {
-                    let old_word = u16::from_be_bytes([pkt[8], pkt[9]]);
-                    pkt[8] = pcfg.ttl;
-                    let new_word = u16::from_be_bytes([pkt[8], pkt[9]]);
-                    update_ipv4_checksum_u16(&mut pkt[..ihl], old_word, new_word);
-                    res.modified = true;
-                    res.ttl_rewritten = true;
-                }
-            }
-            (ihl, pkt[9] == 6)
-        }
-        6 => {
-            if pkt.len() < 40 {
-                return res;
-            }
-            if pcfg.ttl > 0 {
-                let cur_hop = pkt[7];
-                if cur_hop >= MIN_REWRITE_TTL && cur_hop != pcfg.ttl {
-                    pkt[7] = pcfg.ttl;
-                    res.modified = true;
-                    res.ttl_rewritten = true;
-                }
-            }
-            (40, pkt[6] == 6)
-        }
-        _ => return res,
-    };
 
-    if !is_tcp || pkt.len() < tcp_offset + 20 {
+    let tcp_offset = ip.l4_offset;
+    if ip.proto != IPPROTO_TCP || ip.ip_end < tcp_offset + 20 || pkt.len() < tcp_offset + 20 {
         return res;
     }
     let tcp_flags = pkt[tcp_offset + 13];
@@ -274,108 +267,76 @@ pub fn is_intranet_dst(is_ipv6: bool, dst: &[u8; 16]) -> bool {
     }
 }
 
+fn write_fake_tcp_segment(synack_tcp: &[u8], out_tcp: &mut [u8], fake_payload: &[u8]) {
+    out_tcp[0..2].copy_from_slice(&synack_tcp[2..4]);
+    out_tcp[2..4].copy_from_slice(&synack_tcp[0..2]);
+    let sa_seq = u32::from_be_bytes([synack_tcp[4], synack_tcp[5], synack_tcp[6], synack_tcp[7]]);
+    out_tcp[4..8].copy_from_slice(&synack_tcp[8..12]);
+    out_tcp[8..12].copy_from_slice(&sa_seq.wrapping_add(1).to_be_bytes());
+    out_tcp[12] = 0x50;
+    out_tcp[13] = 0x18; // PSH+ACK
+    out_tcp[14..16].copy_from_slice(&65535u16.to_be_bytes());
+    out_tcp[20..20 + fake_payload.len()].copy_from_slice(fake_payload);
+}
+
 pub fn build_desync_inject_packet(
     synack_pkt: &[u8],
+    ip: IpPacketInfo,
     inject_ttl: u8,
     out_buf: &mut [u8; 128],
 ) -> Option<(usize, bool, [u8; 16])> {
-    if synack_pkt.is_empty() {
+    const FAKE_PAYLOAD: &[u8; 16] = b"GET / HTTP/1.1\r\n";
+    if ip.proto != IPPROTO_TCP || ip.ip_end < ip.l4_offset + 20 || synack_pkt.len() < ip.l4_offset + 20
+    {
         return None;
     }
-    const FAKE_PAYLOAD: &[u8; 16] = b"GET / HTTP/1.1\r\n";
-    let version = synack_pkt[0] >> 4;
+    let synack_tcp = &synack_pkt[ip.l4_offset..ip.l4_offset + 20];
+    if (synack_tcp[13] & 0x12) != 0x12 {
+        return None;
+    }
     let ttl = if inject_ttl == 0 { 3 } else { inject_ttl };
 
-    match version {
-        4 => {
-            if synack_pkt.len() < 40 {
-                return None;
-            }
-            let ihl = ((synack_pkt[0] & 0x0f) as usize) * 4;
-            if ihl < 20 || synack_pkt[9] != 6 || synack_pkt.len() < ihl + 20 {
-                return None;
-            }
-            if (synack_pkt[ihl + 13] & 0x12) != 0x12 {
-                return None;
-            }
-            let tot_len = 40 + FAKE_PAYLOAD.len();
-            out_buf[..tot_len].fill(0);
-            out_buf[0] = 0x45;
-            out_buf[2..4].copy_from_slice(&(tot_len as u16).to_be_bytes());
-            out_buf[8] = ttl;
-            out_buf[9] = 6;
-            // Swap src <-> dst IP
-            out_buf[12..16].copy_from_slice(&synack_pkt[16..20]);
-            out_buf[16..20].copy_from_slice(&synack_pkt[12..16]);
-            // Swap src <-> dst port
-            out_buf[20..22].copy_from_slice(&synack_pkt[ihl + 2..ihl + 4]);
-            out_buf[22..24].copy_from_slice(&synack_pkt[ihl..ihl + 2]);
-            // seq = synack.ack, ack = synack.seq + 1
-            let sa_seq = u32::from_be_bytes([
-                synack_pkt[ihl + 4],
-                synack_pkt[ihl + 5],
-                synack_pkt[ihl + 6],
-                synack_pkt[ihl + 7],
-            ]);
-            out_buf[24..28].copy_from_slice(&synack_pkt[ihl + 8..ihl + 12]);
-            out_buf[28..32].copy_from_slice(&sa_seq.wrapping_add(1).to_be_bytes());
-            out_buf[32] = 0x50;
-            out_buf[33] = 0x18; // PSH+ACK
-            out_buf[34..36].copy_from_slice(&65535u16.to_be_bytes());
-            out_buf[40..tot_len].copy_from_slice(FAKE_PAYLOAD);
+    if ip.is_ipv6 {
+        let tot_len = 60 + FAKE_PAYLOAD.len();
+        out_buf[..tot_len].fill(0);
+        out_buf[0] = 0x60;
+        out_buf[4..6].copy_from_slice(&((20 + FAKE_PAYLOAD.len()) as u16).to_be_bytes());
+        out_buf[6] = IPPROTO_TCP;
+        out_buf[7] = ttl;
+        out_buf[8..24].copy_from_slice(&synack_pkt[24..40]);
+        out_buf[24..40].copy_from_slice(&synack_pkt[8..24]);
+        write_fake_tcp_segment(synack_tcp, &mut out_buf[40..tot_len], FAKE_PAYLOAD);
 
-            let ip_csum = compute_ipv4_header_checksum(&out_buf[..20]);
-            out_buf[10..12].copy_from_slice(&ip_csum.to_be_bytes());
-            let mut src4 = [0u8; 4];
-            let mut dst4 = [0u8; 4];
-            src4.copy_from_slice(&out_buf[12..16]);
-            dst4.copy_from_slice(&out_buf[16..20]);
-            let tcp_csum = compute_tcp_checksum_ipv4(src4, dst4, &out_buf[20..tot_len]);
-            out_buf[36..38].copy_from_slice(&tcp_csum.to_be_bytes());
+        let mut src16 = [0u8; 16];
+        let mut dst16 = [0u8; 16];
+        src16.copy_from_slice(&out_buf[8..24]);
+        dst16.copy_from_slice(&out_buf[24..40]);
+        let tcp_csum = compute_tcp_checksum_ipv6(&src16, &dst16, &out_buf[40..tot_len]);
+        out_buf[56..58].copy_from_slice(&tcp_csum.to_be_bytes());
+        Some((tot_len, true, dst16))
+    } else {
+        let tot_len = 40 + FAKE_PAYLOAD.len();
+        out_buf[..tot_len].fill(0);
+        out_buf[0] = 0x45;
+        out_buf[2..4].copy_from_slice(&(tot_len as u16).to_be_bytes());
+        out_buf[8] = ttl;
+        out_buf[9] = IPPROTO_TCP;
+        out_buf[12..16].copy_from_slice(&synack_pkt[16..20]);
+        out_buf[16..20].copy_from_slice(&synack_pkt[12..16]);
+        write_fake_tcp_segment(synack_tcp, &mut out_buf[20..tot_len], FAKE_PAYLOAD);
 
-            let mut dst16 = [0u8; 16];
-            dst16[..4].copy_from_slice(&dst4);
-            Some((tot_len, false, dst16))
-        }
-        6 => {
-            if synack_pkt.len() < 60 || synack_pkt[6] != 6 {
-                return None;
-            }
-            if (synack_pkt[40 + 13] & 0x12) != 0x12 {
-                return None;
-            }
-            let tot_len = 60 + FAKE_PAYLOAD.len();
-            out_buf[..tot_len].fill(0);
-            out_buf[0] = 0x60;
-            out_buf[4..6].copy_from_slice(&((20 + FAKE_PAYLOAD.len()) as u16).to_be_bytes());
-            out_buf[6] = 6;
-            out_buf[7] = ttl;
-            out_buf[8..24].copy_from_slice(&synack_pkt[24..40]);
-            out_buf[24..40].copy_from_slice(&synack_pkt[8..24]);
-            out_buf[40..42].copy_from_slice(&synack_pkt[42..44]);
-            out_buf[42..44].copy_from_slice(&synack_pkt[40..42]);
-            let sa_seq = u32::from_be_bytes([
-                synack_pkt[44],
-                synack_pkt[45],
-                synack_pkt[46],
-                synack_pkt[47],
-            ]);
-            out_buf[44..48].copy_from_slice(&synack_pkt[48..52]);
-            out_buf[48..52].copy_from_slice(&sa_seq.wrapping_add(1).to_be_bytes());
-            out_buf[52] = 0x50;
-            out_buf[53] = 0x18;
-            out_buf[54..56].copy_from_slice(&65535u16.to_be_bytes());
-            out_buf[60..tot_len].copy_from_slice(FAKE_PAYLOAD);
+        let ip_csum = compute_ipv4_header_checksum(&out_buf[..20]);
+        out_buf[10..12].copy_from_slice(&ip_csum.to_be_bytes());
+        let mut src4 = [0u8; 4];
+        let mut dst4 = [0u8; 4];
+        src4.copy_from_slice(&out_buf[12..16]);
+        dst4.copy_from_slice(&out_buf[16..20]);
+        let tcp_csum = compute_tcp_checksum_ipv4(src4, dst4, &out_buf[20..tot_len]);
+        out_buf[36..38].copy_from_slice(&tcp_csum.to_be_bytes());
 
-            let mut src16 = [0u8; 16];
-            let mut dst16 = [0u8; 16];
-            src16.copy_from_slice(&out_buf[8..24]);
-            dst16.copy_from_slice(&out_buf[24..40]);
-            let tcp_csum = compute_tcp_checksum_ipv6(&src16, &dst16, &out_buf[40..tot_len]);
-            out_buf[56..58].copy_from_slice(&tcp_csum.to_be_bytes());
-            Some((tot_len, true, dst16))
-        }
-        _ => None,
+        let mut dst16 = [0u8; 16];
+        dst16[..4].copy_from_slice(&dst4);
+        Some((tot_len, false, dst16))
     }
 }
 
@@ -528,6 +489,7 @@ fn open_raw_socket(is_ipv6: bool) -> io::Result<RawFd> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::packet::parse_ip_packet;
 
     #[test]
     fn l3_mutations_rewrite_ttl_ipid_window_and_clear_ts() {
@@ -563,7 +525,8 @@ mod tests {
             tcp_init_window: 65535,
             ..Default::default()
         };
-        let res = apply_l3_l4_mutations(&mut pkt, &pcfg);
+        let ip = parse_ip_packet(&pkt).unwrap();
+        let res = apply_l3_l4_mutations(&mut pkt, ip, &pcfg);
         assert!(res.modified);
         assert!(res.ttl_rewritten);
         assert!(res.ipid_zeroed);
@@ -662,7 +625,8 @@ mod tests {
         synack[36..38].copy_from_slice(&sa_tcp_csum.to_be_bytes());
 
         let mut out = [0u8; 128];
-        let (len, is_v6, dst) = build_desync_inject_packet(&synack, 3, &mut out).unwrap();
+        let sa_ip = parse_ip_packet(&synack).unwrap();
+        let (len, is_v6, dst) = build_desync_inject_packet(&synack, sa_ip, 3, &mut out).unwrap();
         assert!(!is_v6);
         assert_eq!(&dst[..4], &server_ip);
         assert_eq!(out[8], 3);
@@ -711,7 +675,8 @@ mod tests {
             tcp_init_window: 65535,
             ..Default::default()
         };
-        let res = apply_l3_l4_mutations(&mut pkt, &pcfg);
+        let ip = parse_ip_packet(&pkt).unwrap();
+        let res = apply_l3_l4_mutations(&mut pkt, ip, &pcfg);
         assert!(res.modified);
         assert!(res.ttl_rewritten);
         assert!(!res.ipid_zeroed);
@@ -799,7 +764,8 @@ mod tests {
         synack[53] = 0x12;
 
         let mut out = [0u8; 128];
-        let (len, is_v6, dst) = build_desync_inject_packet(&synack, 4, &mut out).unwrap();
+        let sa_ip = parse_ip_packet(&synack).unwrap();
+        let (len, is_v6, dst) = build_desync_inject_packet(&synack, sa_ip, 4, &mut out).unwrap();
         assert!(is_v6);
         assert_eq!(dst, server);
         assert_eq!(out[7], 4);
@@ -813,8 +779,28 @@ mod tests {
         );
 
         // inject_ttl=0 defaults to 3
-        let (_, _, _) = build_desync_inject_packet(&synack, 0, &mut out).unwrap();
+        let (_, _, _) = build_desync_inject_packet(&synack, sa_ip, 0, &mut out).unwrap();
         assert_eq!(out[7], 3);
+
+        // IPv6 SYN-ACK with Destination Options extension header (l4_offset=48)
+        let mut synack_ext = [0u8; 68];
+        synack_ext[0] = 0x60;
+        synack_ext[4..6].copy_from_slice(&28u16.to_be_bytes());
+        synack_ext[6] = 60;
+        synack_ext[7] = 55;
+        synack_ext[8..24].copy_from_slice(&server);
+        synack_ext[24..40].copy_from_slice(&client);
+        synack_ext[40] = 6;
+        synack_ext[41] = 0;
+        synack_ext[48..68].copy_from_slice(&synack[40..60]);
+        let ext_ip = parse_ip_packet(&synack_ext).unwrap();
+        let (ext_len, ext_v6, _) = build_desync_inject_packet(&synack_ext, ext_ip, 5, &mut out).unwrap();
+        assert!(ext_v6);
+        assert_eq!(out[7], 5);
+        assert_eq!(
+            u16::from_be_bytes([out[56], out[57]]),
+            compute_tcp_checksum_ipv6(&client, &server, &out[40..ext_len])
+        );
     }
 
     #[test]
@@ -827,10 +813,10 @@ mod tests {
             ..Default::default()
         };
 
-        // Empty / truncated / invalid version
-        assert!(!apply_l3_l4_mutations(&mut [], &pcfg).modified);
-        assert!(!apply_l3_l4_mutations(&mut [0x45; 10], &pcfg).modified);
-        assert!(!apply_l3_l4_mutations(&mut [0x55; 40], &pcfg).modified);
+        // Empty / truncated / invalid version rejected by parse_ip_packet
+        assert!(parse_ip_packet(&[]).is_none());
+        assert!(parse_ip_packet(&[0x45; 10]).is_none());
+        assert!(parse_ip_packet(&[0x55; 40]).is_none());
 
         // IPv4 low TTL (< MIN_REWRITE_TTL) + PSH+ACK (non-SYN)
         let mut v4_pkt = [0u8; 40];
@@ -841,7 +827,8 @@ mod tests {
         v4_pkt[32] = 0x50;
         v4_pkt[33] = 0x18; // PSH+ACK
         v4_pkt[34..36].copy_from_slice(&1234u16.to_be_bytes());
-        let res_v4 = apply_l3_l4_mutations(&mut v4_pkt, &pcfg);
+        let ip_v4 = parse_ip_packet(&v4_pkt).unwrap();
+        let res_v4 = apply_l3_l4_mutations(&mut v4_pkt, ip_v4, &pcfg);
         assert!(!res_v4.modified);
         assert_eq!(v4_pkt[8], 3);
         assert_eq!(u16::from_be_bytes([v4_pkt[34], v4_pkt[35]]), 1234);
@@ -855,7 +842,8 @@ mod tests {
         v6_pkt[52] = 0x50;
         v6_pkt[53] = 0x12; // SYN+ACK
         v6_pkt[54..56].copy_from_slice(&1234u16.to_be_bytes());
-        let res_v6 = apply_l3_l4_mutations(&mut v6_pkt, &pcfg);
+        let ip_v6 = parse_ip_packet(&v6_pkt).unwrap();
+        let res_v6 = apply_l3_l4_mutations(&mut v6_pkt, ip_v6, &pcfg);
         assert!(!res_v6.modified);
         assert_eq!(v6_pkt[7], 3);
         assert_eq!(u16::from_be_bytes([v6_pkt[54], v6_pkt[55]]), 1234);
@@ -869,7 +857,8 @@ mod tests {
         udp_pkt[9] = 17; // UDP
         let init_ip = compute_ipv4_header_checksum(&udp_pkt[..20]);
         udp_pkt[10..12].copy_from_slice(&init_ip.to_be_bytes());
-        let res_udp = apply_l3_l4_mutations(&mut udp_pkt, &pcfg);
+        let ip_udp = parse_ip_packet(&udp_pkt).unwrap();
+        let res_udp = apply_l3_l4_mutations(&mut udp_pkt, ip_udp, &pcfg);
         assert!(res_udp.ttl_rewritten && res_udp.ipid_zeroed);
         assert!(!res_udp.tcp_win_rewritten && !res_udp.tcp_ts_cleared);
         assert_eq!(
@@ -902,22 +891,27 @@ mod tests {
         let mut out = [0u8; 128];
         let mut v4 = [0u8; 40];
         v4[0] = 0x45;
+        v4[2..4].copy_from_slice(&40u16.to_be_bytes());
         v4[9] = 6;
         v4[32] = 0x50;
+        let v4_ip = parse_ip_packet(&v4).unwrap();
         for flags in [0x02u8, 0x10u8, 0x18u8, 0x04u8] {
             v4[33] = flags;
-            assert!(build_desync_inject_packet(&v4, 3, &mut out).is_none());
+            assert!(build_desync_inject_packet(&v4, v4_ip, 3, &mut out).is_none());
         }
         v4[9] = 17;
         v4[33] = 0x12;
-        assert!(build_desync_inject_packet(&v4, 3, &mut out).is_none());
+        let v4_udp_ip = parse_ip_packet(&v4).unwrap();
+        assert!(build_desync_inject_packet(&v4, v4_udp_ip, 3, &mut out).is_none());
 
         let mut v6 = [0u8; 60];
         v6[0] = 0x60;
+        v6[4..6].copy_from_slice(&20u16.to_be_bytes());
         v6[6] = 6;
         v6[52] = 0x50;
         v6[53] = 0x18; // PSH+ACK, not SYN+ACK
-        assert!(build_desync_inject_packet(&v6, 3, &mut out).is_none());
+        let v6_ip = parse_ip_packet(&v6).unwrap();
+        assert!(build_desync_inject_packet(&v6, v6_ip, 3, &mut out).is_none());
     }
 
     #[test]

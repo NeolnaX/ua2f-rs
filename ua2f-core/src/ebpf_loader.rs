@@ -104,12 +104,7 @@ impl EbpfFastPath {
             if let Ok(arr) = PerCpuArray::<_, Stats>::try_from(map) {
                 if let Ok(vals) = arr.get(&0, 0) {
                     for s in vals.iter() {
-                        total.packets_seen += s.packets_seen;
-                        total.ua_rewritten += s.ua_rewritten;
-                        total.fallback_to_nfq += s.fallback_to_nfq;
-                        total.non_http += s.non_http;
-                        total.http_keepalive += s.http_keepalive;
-                        total.http_close_offload += s.http_close_offload;
+                        total.accumulate(s);
                     }
                 }
             }
