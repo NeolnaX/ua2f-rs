@@ -15,3 +15,6 @@ perf.data*
 *.swp
 *.swo
 *~
+
+# Compound Engineering local scratch
+.context/compound-engineering/
