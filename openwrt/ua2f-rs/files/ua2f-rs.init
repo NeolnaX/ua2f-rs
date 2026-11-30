@@ -397,6 +397,7 @@ write_runtime_nft() {
 	local block_quic="${8:-0}"
 	local desync_inject="${9:-0}"
 	local desync_inject_skip_443="${10:-0}"
+	local per_packet_l3="${11:-0}"
 
 	{
 		# Add is idempotent. Replace the dispatch table in the same transaction,
@@ -439,15 +440,16 @@ write_runtime_nft() {
 		if [ "$desync_inject" = "1" ]; then
 			echo "    # Dispatch reply-direction TCP SYN-ACKs to ua2f-core for low-TTL desync injection"
 			if [ "$desync_inject_skip_443" = "1" ]; then
-				echo "    oifname \"${lan_iface}\" fib saddr type != local fib daddr type != local meta l4proto tcp ct direction reply tcp flags & (syn | ack) == (syn | ack) tcp sport != { 22, 443 } counter queue num ${q_spec} bypass"
+				echo "    oifname \"${lan_iface}\" fib saddr type != local fib daddr type != local meta l4proto tcp ct direction reply tcp flags & (syn | ack) == (syn | ack) tcp sport != { 22, 443 } counter queue num ${q_spec}"
 			else
-				echo "    oifname \"${lan_iface}\" fib saddr type != local fib daddr type != local meta l4proto tcp ct direction reply tcp flags & (syn | ack) == (syn | ack) tcp sport != 22 counter queue num ${q_spec} bypass"
+				echo "    oifname \"${lan_iface}\" fib saddr type != local fib daddr type != local meta l4proto tcp ct direction reply tcp flags & (syn | ack) == (syn | ack) tcp sport != 22 counter queue num ${q_spec}"
 			fi
 			echo ""
 		fi
 		echo "    # Bypass local/TUN proxy/private/offloaded/exempt TCP traffic"
 		echo "    oifname { \"lo\", \"${lan_iface}\", \"singtun*\", \"tun*\", \"utun*\", \"Meta\" } return"
-		echo "    meta l4proto tcp ct direction original ct mark 43 return"
+		# Classification only bypasses HTTP inspection, not per-packet L3 work.
+		[ "$per_packet_l3" = "0" ] && echo "    meta l4proto tcp ct direction original ct mark 43 return"
 		echo "    tcp dport 22 return"
 		[ "$bypass_443" = "1" ] && echo "    tcp dport 443 return"
 		if [ "$bypass_intranet" = "1" ]; then
@@ -456,8 +458,11 @@ write_runtime_nft() {
 		fi
 		[ "$block_quic" = "1" ] && echo "    meta l4proto udp udp dport 443 counter drop"
 		echo ""
-		echo "    # Dispatch Unclassified(0) & HttpKeepAlive(44) original-direction TCP packets to ua2f-core"
-		echo "    meta l4proto tcp ct direction original counter queue num ${q_spec} bypass"
+		# No queue bypass: an absent listener must drop, not leak an original UA.
+		# Queue L3 UDP even with TC attached, so attachment loss remains safe.
+		[ "$per_packet_l3" = "1" ] && echo "    meta l4proto udp ct direction original counter queue num ${q_spec}"
+		echo "    # Dispatch original-direction TCP requiring inspection or L3 work"
+		echo "    meta l4proto tcp ct direction original counter queue num ${q_spec}"
 		echo "  }"
 		echo "}"
 	} > "$RUNTIME_NFT"
@@ -474,6 +479,7 @@ setup_firewall() {
 	local block_quic="${8:-0}"
 	local desync_inject="${9:-0}"
 	local desync_inject_skip_443="${10:-0}"
+	local per_packet_l3="${11:-0}"
 
 	if ! is_uint "$q_start" || ! is_uint "$q_end" || [ "$q_start" -gt 65535 ] || [ "$q_end" -gt 65535 ] || [ "$q_end" -lt "$q_start" ]; then
 		log_msg err "invalid NFQUEUE range '${q_start}-${q_end}'; refusing to configure firewall"
@@ -532,7 +538,7 @@ setup_firewall() {
 	local q_spec="$q_start"
 	[ "$q_end" -gt "$q_start" ] && q_spec="${q_start}-${q_end}"
 
-	write_runtime_nft "$q_spec" "$bypass_443" "$bypass_intranet" "$lan_iface" "$use_own_ft" "$want_hw_flag" "$dev_csv" "$block_quic" "$desync_inject" "$desync_inject_skip_443"
+	write_runtime_nft "$q_spec" "$bypass_443" "$bypass_intranet" "$lan_iface" "$use_own_ft" "$want_hw_flag" "$dev_csv" "$block_quic" "$desync_inject" "$desync_inject_skip_443" "$per_packet_l3"
 
 	local nft_err=""
 	if nft_err="$(nft -f "$RUNTIME_NFT" 2>&1)"; then
@@ -541,7 +547,7 @@ setup_firewall() {
 
 	if [ "$use_own_ft" -eq 1 ] && [ "$want_hw_flag" -eq 1 ]; then
 		log_msg warn "hardware flowtable offload failed (${nft_err}); retrying with software flowtable"
-		write_runtime_nft "$q_spec" "$bypass_443" "$bypass_intranet" "$lan_iface" 1 0 "$dev_csv" "$block_quic" "$desync_inject" "$desync_inject_skip_443"
+		write_runtime_nft "$q_spec" "$bypass_443" "$bypass_intranet" "$lan_iface" 1 0 "$dev_csv" "$block_quic" "$desync_inject" "$desync_inject_skip_443" "$per_packet_l3"
 		if nft_err="$(nft -f "$RUNTIME_NFT" 2>&1)"; then
 			return 0
 		fi
@@ -549,7 +555,7 @@ setup_firewall() {
 
 	if [ "$use_own_ft" -eq 1 ]; then
 		log_msg warn "software flowtable setup failed (${nft_err}); falling back to NFQUEUE-only ruleset"
-		write_runtime_nft "$q_spec" "$bypass_443" "$bypass_intranet" "$lan_iface" 0 0 "" "$block_quic" "$desync_inject" "$desync_inject_skip_443"
+		write_runtime_nft "$q_spec" "$bypass_443" "$bypass_intranet" "$lan_iface" 0 0 "" "$block_quic" "$desync_inject" "$desync_inject_skip_443" "$per_packet_l3"
 		if nft_err="$(nft -f "$RUNTIME_NFT" 2>&1)"; then
 			return 0
 		fi
@@ -638,7 +644,7 @@ apply_uci_firewall() {
 	local ebpf_enabled ebpf_dir ttl ipid_zero tcp_ts_clear tcp_win block_quic
 	local desync_reorder desync_reorder_bytes desync_reorder_packets desync_inject desync_inject_ttl desync_ports
 	local bypass_443_orig desync_inject_skip_443=0
-	local has_l3_l4=0 ebpf_active=0
+	local has_l3_l4=0 ebpf_active=0 per_packet_l3=0
 	read_and_validate_core_uci || return 1
 
 	config_get_bool bypass_443 main bypass_443 1
@@ -649,10 +655,12 @@ apply_uci_firewall() {
 	if [ "$ttl" -gt 0 ]; then
 		flow_offload="none"
 		has_l3_l4=1
+		per_packet_l3=1
 	fi
 	if [ "$ipid_zero" -eq 1 ]; then
 		flow_offload="none"
 		has_l3_l4=1
+		per_packet_l3=1
 	fi
 	if [ "$tcp_ts_clear" -eq 1 ]; then
 		has_l3_l4=1
@@ -689,7 +697,7 @@ apply_uci_firewall() {
 		fi
 	fi
 
-	setup_firewall "$queue_start" "$queue_end" "$bypass_443" "$bypass_intranet" "$flow_offload" "$flow_devices" "$lan_iface" "$block_quic" "$desync_inject" "$desync_inject_skip_443"
+	setup_firewall "$queue_start" "$queue_end" "$bypass_443" "$bypass_intranet" "$flow_offload" "$flow_devices" "$lan_iface" "$block_quic" "$desync_inject" "$desync_inject_skip_443" "$per_packet_l3"
 }
 
 reconcile_token_valid() {
@@ -940,12 +948,33 @@ stop_service() {
 	# Invalidate and kill any pending post-start reconcile first: a child still
 	# sleeping in the polling window must never reload the firewall after stop.
 	cancel_reconcile
-	cleanup_firewall
+	# A restart retains the no-bypass dispatch while no queues are bound.
+	# An explicit stop is intentional and restores the original firewall.
+	[ "${UA2F_RESTARTING:-0}" = "1" ] || cleanup_firewall
+}
+
+restart() {
+	local UA2F_RESTARTING=1
+	local enabled handle_fw rc=0
+	config_load ua2f_rs
+	config_get_bool enabled main enabled 0
+	config_get_bool handle_fw main handle_fw 1
+	if [ "$enabled" -eq 1 ] && [ "$handle_fw" -eq 1 ]; then
+		# Install the safe path BEFORE the old TC/core is stopped. Failure must
+		# leave the old daemon and dispatch intact, not open a restart gap.
+		apply_uci_firewall 1 || return 1
+	else
+		UA2F_RESTARTING=0
+	fi
+	trap '' TERM
+	stop "$@"
+	trap - TERM
+	start "$@" || rc=$?
+	return "$rc"
 }
 
 reload_service() {
-	stop
-	start
+	restart "$@"
 }
 
 service_triggers() {

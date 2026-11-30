@@ -7,6 +7,21 @@ import subprocess
 import time
 from pathlib import Path
 
+def wait_core_ready(remote, old_pids, ebpf, queues, queue_start, attempts=60, delay=.5):
+    """Old queues and a transiently absent PID are not proof of a new start."""
+    expected = set(range(queue_start, queue_start + queues))
+    for _ in range(attempts):
+        pids = remote('pidof ua2f-core || true').split()
+        if len(pids) == 1 and pids[0].isdigit() and pids[0] not in old_pids:
+            pid = pids[0]
+            command = remote(f'cat /proc/{pid}/cmdline 2>/dev/null || true').split('\0')
+            queue_rows = remote('cat /proc/net/netfilter/nfnetlink_queue 2>/dev/null || true')
+            bound = {int(row.split()[0]) for row in queue_rows.splitlines() if row.split()}
+            if command[0] and ('--ebpf' in command) == bool(ebpf) and expected <= bound:
+                return pid
+        time.sleep(delay)
+    raise AssertionError('new NFQUEUE generation not ready')
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--router', default='root@192.168.23.1')
@@ -105,12 +120,11 @@ table inet ua2f_check {{
 }}
 EOF''')
         for ebpf in (0,1):
+            old_pids = remote('pidof ua2f-core || true').split()
+            queues = int(remote('uci -q get ua2f_rs.main.queues || echo 4'))
+            queue_start = int(remote('uci -q get ua2f_rs.main.queue_start || echo 10010'))
             remote(f"set -e; uci set ua2f_rs.main.enabled=1; uci set ua2f_rs.main.verbose={int(args.verbose)}; uci set ua2f_rs.main.ebpf_enabled={ebpf}; uci set ua2f_rs.main.bypass_intranet=1; uci commit ua2f_rs; /etc/init.d/ua2f-rs restart")
-            # Wait for the current daemon to bind all four queues / load BPF.
-            for _ in range(60):
-                if int(remote("wc -l </proc/net/netfilter/nfnetlink_queue") or 0) >= 4: break
-                time.sleep(.5)
-            else: raise AssertionError('NFQUEUE not ready')
+            wait_core_ready(remote, old_pids, ebpf, max(queues, 1), queue_start)
             if ebpf:
                 link = remote('. /etc/init.d/ua2f-rs; ebpf_tc_attached br-lan && echo attached')
                 assert link == 'attached', link
