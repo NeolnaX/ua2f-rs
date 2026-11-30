@@ -186,3 +186,26 @@ PR #1（`8b4442a`）合并 L3/L4 与 DPI Desync 逻辑后，原单函数全量�
 | **L3/L4 改写 + `block_quic=1`** | ✅ PASS | eBPF 实测 `ttl=64`、`id=0`、`win=65535` + TS 清零；UDP/443 `10/10` 全部丢弃（`quic_blocked=10`） |
 | **奇数/偶数偏移 TCP Timestamp (`pad=1` & `pad=0`)** | ✅ PASS | `ts_off=27` (`pad=1`) 与 `ts_off=26` (`pad=0`) 实抓 TS 10B 全 `0x01`，相邻选项无损且 RFC 793 TCP 校验和重算 `0x0000` |
 | **DPI Desync (`desync_reorder` + `desync_inject`)** | ✅ PASS | Keep-Alive `10/10` 成功且 100% UA 改写，`FLOW_DESYNC` 首包下放 NFQUEUE，实抓 `TTL=3` 注入包；`desync_inject_ttl=9` 被 init 拒绝 |
+
+---
+
+## 七、 全新 5 模式 × 6 工作负载全矩阵压测（`scripts/router_bench/`）
+
+> **测试套件：** [scripts/router_bench/](../scripts/router_bench/README.md)（独立静态 Rust `aarch64` 服务端 `bench_srv` + 编译型本机压测端 `bench_cli` + 全自动编排 `run_router_bench.sh`，新增整机 CPU% / SoftIRQ% 采样、短连接 CPS、跨分段 Split-UA 回退以及 P50/P95/P99 延迟分布）。  
+> **实测结论：** 全矩阵 `Err = 0`，Mode B–E 的 `UA 改写率 = 100.00%`；总改写数严格守恒（`Mode B/D`: `88,138 eBPF + 4,500 NFQ = 92,638 == Mode C 92,638`；`Split-UA` `fallback_to_nfq = 4,500` 精准对应 `500 预热 + 4,000 计时`；`Mode D/E` `tcp_ts_cleared = tcp_win_rewritten = 6,431` 精准匹配全部 TCP SYN）。
+
+### 1. 五模式综合矩阵（Ruijie RG-X60，Linux `6.18.60 aarch64`，4 核）
+
+| 模式 | Verifier / TCX | 峰值 RSS | `1 KiB` KA (128c, 50k)<br>QPS · 进程 / 整机 CPU | `64 KiB` KA (128c, 20k)<br>Mbps · 进程 / 整机 CPU | Short-Conn CPS (64c, 5k)<br>QPS · P50 · 进程 CPU | Split-UA (32c, 4k)<br>QPS · P50 · 进程 CPU | `4 MiB` Close (16c)<br>Mbps · P50 | `iperf3 -P 4` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | ---: |
+| **A · `direct`** | — | — | `30,970` · — / `63.9%` | `937.9` · — / `58.1%` | `5,100` · `12.85 ms` · — | `22,308` · `1.28 ms` · — | `939.5` · `570.5 ms` | `940.9 Mbps` |
+| **B · `ebpf_default`** | TCX(46) `12.5s` | `796 kB` | **`27,808`** · **`0.00%`** / **`57.3%`** | **`942.0`** · **`0.08%`** / **`55.9%`** | **`4,396`** · `14.79 ms` · **`0.73%`** | **`19,909`** · `1.56 ms` · `59.32%` | `938.8` · `571.8 ms` | `940.7 Mbps` |
+| **C · `nfq_only`** | — | `736 kB` | `29,915` · `60.15%` / `76.2%` | `938.1` · `53.81%` / `75.3%` | `6,002` · `10.66 ms` · `34.76%` | `19,494` · `1.61 ms` · `61.98%` | `940.5` · `566.3 ms` | `940.8 Mbps` |
+| **D · `ebpf_l3_l4`** | TCX(46) `13.2s` | `792 kB` | **`27,923`** · **`0.45%`** / **`58.7%`** | **`948.2`** · **`0.00%`** / **`55.7%`** | **`4,433`** · `14.69 ms` · **`1.47%`** | **`19,389`** · `1.59 ms` · `61.98%` | **`945.2`** · `567.3 ms` | `949.0 Mbps` |
+| **E · `full_desync`** | TCX(46) `13.1s` | `856 kB` | `27,672` · `0.38%` / `51.6%` | **`951.0`** · `0.15%` / `47.6%` | `304.3`* · `208.0 ms`* · `3.71%` | `18,075` · `1.69 ms` · `16.80%` | `734.2`* · `751.0 ms`* | `948.8 Mbps` |
+
+### 2. 关键性能结论与架构边界说明
+
+- **eBPF TCX 整机省核约 19 个百分点**：`1 KiB` 与 `64 KiB` Keep-Alive 下，`ebpf_default` 不仅将用户态进程 CPU 由 `53.8%–60.2%` 降至 `0.00%–0.08%`，还将 4 核整机总 CPU 从 `75.3%–76.2%` 压降至 `55.9%–57.3%`（SoftIRQ 同步下降），所有大包场景均跑满千兆线速（`939–951 Mbps`）。
+- **L3/L4 + QUIC 内核反检测近零开销**：`ebpf_l3_l4`（`ttl=64`、`ipid_zero=1`、`tcp_ts_clear=1`、`tcp_win=65535`、`block_quic=1`）在全部 5 项负载下与 `ebpf_default` 吞吐/CPU 基本持平。
+- **\* `full_desync` 短连接 208 ms RTO 边界说明**：压测采用的 DNAT + Masquerade 拓扑中，`postrouting_mangle`（`-155`）位于 `prerouting` DNAT（`-105`）之后、`masquerade`（`+95`）之前，导致 `desync_reorder` 从 `OUTPUT` 注入的第二半报文在 `masquerade` 处与原连接发生源端口冲突而被改写源端口，触发客户端 1 次 Linux `TCP_RTO_MIN`（`200 ms`）重传（实测 `min = 204.4 ms`、`P50 = 208.0 ms`、`max = 416.6 ms = 2×RTO`，整机 CPU 仅 `6.5%`）。标准无 DNAT 的 LAN → WAN 出网 `masquerade` 路径不存在此端口冲突；叠加 DNAT/透明代理回环时需注意该交互特征。
