@@ -81,14 +81,20 @@ assert_rejects_start_and_reload() {
 
 setup_sandbox() {
 	SANDBOX="$TMP_ROOT/$1"
-	mkdir -p "$SANDBOX/sys/class/net" "$SANDBOX/run"
+	mkdir -p "$SANDBOX/sys/class/net" "$SANDBOX/proc" "$SANDBOX/run"
 	UA2F_RUNTIME_NFT="$SANDBOX/run/ua2f-rs.nft"
 	UA2F_FW4_PATCHED_FLAG="$SANDBOX/run/ua2f-rs.fw4_patched"
 	UA2F_SYSFS_NET="$SANDBOX/sys/class/net"
+	UA2F_PROC_DIR="$SANDBOX/proc"
 	UA2F_PROG="$SANDBOX/ua2f-core"
 	UA2F_EBPF_OBJ="$SANDBOX/ua2f-ebpf"
 	UA2F_FW_INIT="$SANDBOX/no-such-firewall-init"
-	export UA2F_RUNTIME_NFT UA2F_FW4_PATCHED_FLAG UA2F_SYSFS_NET UA2F_PROG UA2F_EBPF_OBJ UA2F_FW_INIT
+	UA2F_RECONCILE_PID_FILE="$SANDBOX/run/ua2f-rs.reconcile.pid"
+	UA2F_RECONCILE_TOKEN_FILE="$SANDBOX/run/ua2f-rs.reconcile.token"
+	UA2F_RECONCILE_SYNC=1
+	UA2F_RECONCILE_DELAY=0
+	export UA2F_RUNTIME_NFT UA2F_FW4_PATCHED_FLAG UA2F_SYSFS_NET UA2F_PROC_DIR UA2F_PROG UA2F_EBPF_OBJ UA2F_FW_INIT
+	export UA2F_RECONCILE_PID_FILE UA2F_RECONCILE_TOKEN_FILE UA2F_RECONCILE_SYNC UA2F_RECONCILE_DELAY
 
 	NFT_LOG="$SANDBOX/nft.log"
 	LOG_FILE="$SANDBOX/syslog.log"
@@ -110,6 +116,7 @@ setup_sandbox() {
 	MOCK_NFT_ALL_FAIL=0
 	MOCK_NFT_DELETE_FAIL=0
 	MOCK_WAN_ROUTE="default via 100.64.0.1 dev pppoe-wan"
+	MOCK_TC_FILTER_OUTPUT=""
 
 	UCI_enabled=1
 	UCI_custom_ua=""
@@ -168,6 +175,14 @@ fw4() {
 ip() {
 	if [ "${1:-}" = "-4" ] && [ "${2:-}" = "route" ]; then
 		printf '%s\n' "$MOCK_WAN_ROUTE"
+		return 0
+	fi
+	return 1
+}
+
+tc() {
+	if [ "${1:-}" = "filter" ] && [ "${2:-}" = "show" ] && [ "${3:-}" = "dev" ] && [ "${5:-}" = "ingress" ]; then
+		printf '%s\n' "${MOCK_TC_FILTER_OUTPUT:-}"
 		return 0
 	fi
 	return 1
@@ -485,6 +500,7 @@ assert_not_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "tcp dport 443 return
 # 10b: desync_reorder=1 + desync_ports='80' (no 443) with eBPF active keeps bypass_443
 setup_sandbox "bypass443_port80_only"
 printf '\177ELF' > "$UA2F_EBPF_OBJ"
+MOCK_TC_FILTER_OUTPUT='filter protocol all pref 49152 bpf chain 0 handle 0x1 ua2f_tc_fastpath:[42] direct-action id 42 tag 00 jited'
 UCI_desync_reorder=1
 UCI_desync_ports="80"
 UCI_bypass_443=1
@@ -509,9 +525,10 @@ UCI_bypass_443=1
 start_service
 assert_not_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "tcp dport 443 return" "missing eBPF binary with tcp_win suppresses bypass_443"
 
-# 10e: ebpf_enabled=1 WITH eBPF ELF binary + ttl=64 keeps bypass_443 (eBPF handles TTL)
+# 10e: ebpf_enabled=1 WITH eBPF ELF binary + attached TC program + ttl=64 keeps bypass_443
 setup_sandbox "bypass443_ebpf_ttl"
 printf '\177ELF' > "$UA2F_EBPF_OBJ"
+MOCK_TC_FILTER_OUTPUT='filter protocol all pref 49152 bpf chain 0 handle 0x1 ua2f_tc_fastpath:[42] direct-action id 42 tag 00 jited'
 UCI_ebpf_enabled=1
 UCI_ttl=64
 UCI_bypass_443=1
@@ -533,12 +550,13 @@ assert_not_contains "$(cat "$PROCD_CMD_FILE")" "--ebpf" "empty eBPF object must 
 # 10g: egress attachment cannot handle ingress TTL, so ttl=64 must suppress bypass_443
 setup_sandbox "bypass443_ebpf_egress"
 printf '\177ELF' > "$UA2F_EBPF_OBJ"
+MOCK_TC_FILTER_OUTPUT='filter protocol all pref 49152 bpf chain 0 handle 0x1 ua2f_tc_fastpath:[42] direct-action id 42 tag 00 jited'
 UCI_ebpf_enabled=1
 UCI_ebpf_dir=egress
 UCI_ttl=64
 UCI_bypass_443=1
 start_service
-assert_not_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "tcp dport 443 return" "egress eBPF with ttl=64 suppresses bypass_443"
+assert_not_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "tcp dport 443 return" "egress eBPF with ttl=64 suppresses bypass_443 even when a TC program is attached"
 assert_contains "$(cat "$PROCD_CMD_FILE")" "--ebpf-dir egress" "procd still passes the configured eBPF direction"
 
 # 10h: bypass_443=1 without explicit 443 in desync_ports excludes reply SYN-ACKs on 443
@@ -579,6 +597,93 @@ UCI_bypass_443=1
 start_service
 assert_not_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "tcp dport 443 return" "disabled eBPF with ttl=64 suppresses bypass_443"
 assert_not_contains "$(cat "$PROCD_CMD_FILE")" "--ebpf" "disabled eBPF does not pass --ebpf even when the object exists"
+
+# 10l: static ELF exists but the TC program is NOT attached (verifier rejection /
+# old kernel / attach failure -> NFQUEUE fallback). An unrelated bridger_input
+# filter must not be mistaken for ua2f: fail closed and force bypass_443=0.
+setup_sandbox "bypass443_tc_not_attached"
+printf '\177ELF' > "$UA2F_EBPF_OBJ"
+UCI_ebpf_enabled=1
+UCI_ebpf_dir=ingress
+UCI_ttl=64
+UCI_bypass_443=1
+MOCK_TC_FILTER_OUTPUT='filter protocol all pref 49152 bpf chain 0 handle 0x1 bridger_input:[7] direct-action not_in_hw id 7 tag 00 jited'
+start_service
+assert_not_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "tcp dport 443 return" "unattached ua2f TC (bridger_input only) must force bypass_443=0"
+assert_not_contains "$(cat "$FW4_CHAIN")" "offload HTTPS" "unattached ua2f TC must not leave an fw4 443 offload rule"
+assert_contains "$(cat "$LOG_FILE")" "not attached on 'br-lan'" "logged failed post-start TC reconcile instead of failing silently"
+
+# 10m: the same configuration with ua2f_tc_fastpath actually attached keeps 443
+# on the eBPF fast path (bypass_443=1).
+setup_sandbox "bypass443_tc_attached"
+printf '\177ELF' > "$UA2F_EBPF_OBJ"
+UCI_ebpf_enabled=1
+UCI_ebpf_dir=ingress
+UCI_ttl=64
+UCI_bypass_443=1
+MOCK_TC_FILTER_OUTPUT='filter protocol all pref 49152 bpf chain 0 handle 0x1 ua2f_tc_fastpath:[42] direct-action not_in_hw id 42 tag 00 jited'
+start_service
+assert_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "tcp dport 443 return" "attached ua2f TC restores bypass_443=1"
+assert_not_contains "$(cat "$LOG_FILE")" "not attached on 'br-lan'" "attached TC does not log a reconcile warning"
+
+# 10n: pure UA mode (has_l3_l4=0) keeps the default bypass_443=1 performance path
+# even when no ua2f TC program is attached.
+setup_sandbox "bypass443_pure_ua_no_tc"
+printf '\177ELF' > "$UA2F_EBPF_OBJ"
+UCI_ebpf_enabled=1
+UCI_ttl=0
+UCI_ipid_zero=0
+UCI_tcp_ts_clear=0
+UCI_tcp_win=0
+UCI_bypass_443=1
+MOCK_TC_FILTER_OUTPUT='filter protocol all pref 49152 bpf chain 0 handle 0x1 bridger_input:[7] direct-action id 7 jited'
+start_service
+assert_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "tcp dport 443 return" "pure UA mode keeps bypass_443=1 without a TC program"
+assert_contains "$(cat "$FW4_CHAIN")" "offload HTTPS" "pure UA mode keeps fw4 HTTPS offload"
+
+# 10o: a late TC attach is reconciled back to bypass_443=1 by reloading the fw.
+setup_sandbox "reconcile_restores_bypass443"
+printf '\177ELF' > "$UA2F_EBPF_OBJ"
+UCI_ttl=64
+UCI_bypass_443=1
+MOCK_TC_FILTER_OUTPUT='filter protocol all pref 49152 bpf chain 0 handle 0x1 bridger_input:[7] direct-action id 7 jited'
+start_service
+assert_not_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "tcp dport 443 return" "initial start without TC keeps bypass_443=0"
+assert_not_contains "$(cat "$FW4_CHAIN")" "offload HTTPS" "initial start without TC keeps fw4 HTTPS off NFQUEUE bypass"
+MOCK_TC_FILTER_OUTPUT='filter protocol all pref 49152 bpf chain 0 handle 0x1 ua2f_tc_fastpath:[42] direct-action id 42 jited'
+reconcile_ebpf_firewall "br-lan"
+assert_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "tcp dport 443 return" "reconcile after attach restores bypass_443=1"
+assert_contains "$(cat "$LOG_FILE")" "restoring bypass_443" "logged eBPF TC attach reconciliation"
+
+# 10p: stop_service must kill a pending reconcile child and invalidate its
+# generation before cleanup, so a late sleep cannot resurrect the firewall.
+setup_sandbox "reconcile_stop_race"
+printf '\177ELF' > "$UA2F_EBPF_OBJ"
+UCI_ttl=64
+UCI_bypass_443=1
+MOCK_TC_FILTER_OUTPUT='filter protocol all pref 49152 bpf chain 0 handle 0x1 bridger_input:[7] direct-action id 7 jited'
+UA2F_RECONCILE_SYNC=0
+UA2F_RECONCILE_DELAY=30
+start_service
+WAIT_LOOPS=0
+while [ ! -s "$UA2F_RECONCILE_PID_FILE" ] && [ "$WAIT_LOOPS" -lt 50 ]; do
+	WAIT_LOOPS=$((WAIT_LOOPS + 1))
+	sleep 0.1 2>/dev/null || sleep 1
+done
+[ -s "$UA2F_RECONCILE_PID_FILE" ] || fail "background reconcile must record its pid"
+RECONCILE_PID="$(cat "$UA2F_RECONCILE_PID_FILE")"
+kill -0 "$RECONCILE_PID" 2>/dev/null || fail "background reconcile child must be running"
+# If the child survived stop it would see the attached TC and reload the fw.
+MOCK_TC_FILTER_OUTPUT='filter protocol all pref 49152 bpf chain 0 handle 0x1 ua2f_tc_fastpath:[42] direct-action id 42 jited'
+stop_service
+wait "$RECONCILE_PID" 2>/dev/null || true
+if kill -0 "$RECONCILE_PID" 2>/dev/null; then
+	fail "stop_service must kill the pending reconcile child"
+fi
+[ ! -e "$UA2F_RECONCILE_PID_FILE" ] || fail "stop_service must remove the reconcile pid file"
+[ ! -e "$UA2F_RECONCILE_TOKEN_FILE" ] || fail "stop_service must invalidate the reconcile generation token"
+[ ! -e "$UA2F_RUNTIME_NFT" ] || fail "a stopped reconcile child must not reload the firewall"
+assert_not_contains "$(cat "$LOG_FILE")" "restoring bypass_443" "killed reconcile child must not log a firewall restore"
 
 # --- Test 11: patch_fw4_flowtable removes every matching unconditional fw4 offload handle ---
 setup_sandbox "fw4_multi_offload"
@@ -818,5 +923,129 @@ for bad_ttl in 9 255; do
 	assert_rejects_start_and_reload "desync_inject_ttl=$bad_ttl"
 done
 assert_contains "$(cat "$LOG_FILE")" "invalid desync_inject_ttl" "logged invalid desync_inject_ttl boundary"
+
+# --- Test 17: TCX BPF links (Linux 6.6+ / Aya 0.13) are detected via fdinfo ---
+# TCX links never appear in `tc filter show`; tc output stays empty throughout.
+# The only evidence is ua2f-core's held BPF link fdinfo.
+unset UA2F_RECONCILE_TRIES
+assert_eq "$(reconcile_max_tries)" "25" "default eBPF reconcile polling window is 25 tries"
+UA2F_RECONCILE_TRIES=2
+assert_eq "$(reconcile_max_tries)" "2" "UA2F_RECONCILE_TRIES overrides the polling window"
+unset UA2F_RECONCILE_TRIES
+
+setup_sandbox "tcx_ingress_link"
+printf '\177ELF' > "$UA2F_EBPF_OBJ"
+UCI_ebpf_enabled=1
+UCI_ebpf_dir=ingress
+UCI_tcp_win=65535
+UCI_bypass_443=1
+MOCK_TC_FILTER_OUTPUT=""
+mkdir -p "$UA2F_SYSFS_NET/br-lan" "$UA2F_PROC_DIR/4242/fdinfo"
+printf '11\n' > "$UA2F_SYSFS_NET/br-lan/ifindex"
+start_service
+assert_not_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "tcp dport 443 return" "no TCX link yet must keep bypass_443=0"
+
+# Fake /proc/<pid>/comm + fdinfo for ua2f-core holding a TCX ingress link.
+printf 'ua2f-core\n' > "$UA2F_PROC_DIR/4242/comm"
+printf 'link_type:\ttcx\nifindex:\t11\nattach_type:\t46 (ingress)\n' > "$UA2F_PROC_DIR/4242/fdinfo/10"
+ebpf_tc_attached "br-lan" || fail "TCX ingress link in ua2f-core fdinfo must count as attached"
+reconcile_ebpf_firewall "br-lan" || fail "reconcile must succeed once the TCX ingress link appears"
+assert_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "tcp dport 443 return" "TCX ingress link restores bypass_443=1"
+assert_contains "$(cat "$FW4_CHAIN")" "offload HTTPS" "TCX ingress link restores fw4 HTTPS offload"
+assert_contains "$(cat "$LOG_FILE")" "restoring bypass_443" "logged TCX attach reconciliation"
+
+# Bare attach_type 46 (without the "(ingress)" suffix) must also be accepted.
+printf 'link_type:\ttcx\nifindex:\t11\nattach_type:\t46\n' > "$UA2F_PROC_DIR/4242/fdinfo/10"
+ebpf_tc_attached "br-lan" || fail "bare TCX attach_type 46 must be accepted"
+
+# TCX egress links (attach_type 47) must never be mistaken for ingress.
+setup_sandbox "tcx_egress_link"
+printf '\177ELF' > "$UA2F_EBPF_OBJ"
+UCI_ebpf_enabled=1
+UCI_ebpf_dir=ingress
+UCI_tcp_win=65535
+UCI_bypass_443=1
+MOCK_TC_FILTER_OUTPUT=""
+mkdir -p "$UA2F_SYSFS_NET/br-lan" "$UA2F_PROC_DIR/4242/fdinfo"
+printf '11\n' > "$UA2F_SYSFS_NET/br-lan/ifindex"
+printf 'ua2f-core\n' > "$UA2F_PROC_DIR/4242/comm"
+printf 'link_type:\ttcx\nifindex:\t11\nattach_type:\t47 (egress)\n' > "$UA2F_PROC_DIR/4242/fdinfo/10"
+if ebpf_tc_attached "br-lan"; then
+	fail "TCX egress link (attach_type 47) must not count as ingress"
+fi
+start_service
+assert_not_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "tcp dport 443 return" "TCX egress link must force bypass_443=0"
+assert_not_contains "$(cat "$FW4_CHAIN")" "offload HTTPS" "TCX egress link must not leave an fw4 443 offload rule"
+assert_contains "$(cat "$LOG_FILE")" "not attached on 'br-lan'" "logged failed reconcile for TCX egress link"
+
+# A TCX link on a different ifindex must not satisfy this interface.
+setup_sandbox "tcx_ifindex_mismatch"
+printf '\177ELF' > "$UA2F_EBPF_OBJ"
+UCI_ebpf_enabled=1
+UCI_ebpf_dir=ingress
+UCI_tcp_win=65535
+UCI_bypass_443=1
+MOCK_TC_FILTER_OUTPUT=""
+mkdir -p "$UA2F_SYSFS_NET/br-lan" "$UA2F_PROC_DIR/4242/fdinfo"
+printf '11\n' > "$UA2F_SYSFS_NET/br-lan/ifindex"
+printf 'ua2f-core\n' > "$UA2F_PROC_DIR/4242/comm"
+printf 'link_type:\ttcx\nifindex:\t99\nattach_type:\t46 (ingress)\n' > "$UA2F_PROC_DIR/4242/fdinfo/10"
+if ebpf_tc_attached "br-lan"; then
+	fail "TCX link ifindex 99 must not match br-lan ifindex 11"
+fi
+start_service
+assert_not_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "tcp dport 443 return" "TCX ifindex mismatch must force bypass_443=0"
+assert_not_contains "$(cat "$FW4_CHAIN")" "offload HTTPS" "TCX ifindex mismatch must not leave an fw4 443 offload rule"
+assert_contains "$(cat "$LOG_FILE")" "not attached on 'br-lan'" "logged failed reconcile for TCX ifindex mismatch"
+
+# --- Test 18: hot restart must ignore the old PID's TCX/tc attachment ---
+# Old PID 10242 still holds a TCX ingress link while the new instance starts.
+# It must not satisfy the probe, so the initial firewall stays fail-closed.
+setup_sandbox "hot_restart_tcx_race"
+printf '\177ELF' > "$UA2F_EBPF_OBJ"
+UCI_ebpf_enabled=1
+UCI_ebpf_dir=ingress
+UCI_ttl=64
+UCI_bypass_443=1
+MOCK_TC_FILTER_OUTPUT='filter protocol all pref 49152 bpf chain 0 handle 0x1 ua2f_tc_fastpath:[42] direct-action id 42 jited'
+mkdir -p "$UA2F_SYSFS_NET/br-lan" "$UA2F_PROC_DIR/10242/fdinfo"
+printf '11\n' > "$UA2F_SYSFS_NET/br-lan/ifindex"
+printf 'ua2f-core\n' > "$UA2F_PROC_DIR/10242/comm"
+printf 'link_type:\ttcx\nifindex:\t11\nattach_type:\t46 (ingress)\n' > "$UA2F_PROC_DIR/10242/fdinfo/10"
+assert_eq "$(list_ua2f_core_pids)" "10242" "list_ua2f_core_pids finds the old ua2f-core PID"
+if ebpf_tcx_link_attached "br-lan" "10242"; then
+	fail "old PID 10242 TCX link must be excluded from the new-instance probe"
+fi
+if ebpf_tc_attached "br-lan" "10242"; then
+	fail "old PID 10242 must block the legacy tc fallback while it is still alive"
+fi
+
+UA2F_RECONCILE_TRIES=2
+export UA2F_RECONCILE_TRIES
+start_service
+assert_not_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "tcp dport 443 return" "hot restart with only old PID TCX must start fail-closed"
+assert_contains "$(cat "$LOG_FILE")" "not attached on 'br-lan'" "hot restart timeout must log the missing new TCX link"
+
+# Prove the reconcile timeout fallback: first simulate a leaked bypass_443=1
+# (unexcluded probe sees the old TCX link), then time out and force fail-closed.
+apply_uci_firewall 0
+assert_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "tcp dport 443 return" "old TCX link can be seen by a non-excluding probe"
+reconcile_ebpf_firewall "br-lan" "" "10242" || true
+assert_not_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "tcp dport 443 return" "reconcile timeout must fall back to bypass_443=0 while old PID lives"
+
+# New instance PID 11972 attaches TCX ingress; only then restore bypass_443=1.
+mkdir -p "$UA2F_PROC_DIR/11972/fdinfo"
+printf 'ua2f-core\n' > "$UA2F_PROC_DIR/11972/comm"
+printf 'link_type:\ttcx\nifindex:\t11\nattach_type:\t46 (ingress)\n' > "$UA2F_PROC_DIR/11972/fdinfo/11"
+assert_eq "$(list_ua2f_core_pids)" "10242 11972" "list_ua2f_core_pids reports both hot-restart PIDs"
+ebpf_tcx_link_attached "br-lan" "10242" || fail "new PID 11972 TCX link must be detected despite old PID exclusion"
+reconcile_ebpf_firewall "br-lan" "" "10242" || fail "reconcile must succeed for new PID 11972 TCX attach"
+assert_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "tcp dport 443 return" "new PID 11972 TCX attach restores bypass_443=1"
+assert_contains "$(cat "$LOG_FILE")" "restoring bypass_443" "logged hot-restart TCX attach reconciliation"
+
+# Legacy tc attachment only counts once every excluded old PID has exited.
+rm -rf "$UA2F_PROC_DIR/10242" "$UA2F_PROC_DIR/11972"
+ebpf_tc_attached "br-lan" "10242" || fail "legacy tc attachment must count after the excluded old PID exits"
+unset UA2F_RECONCILE_TRIES
 
 echo "[test_openwrt_init] all init & hotplug assertions passed"

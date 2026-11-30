@@ -72,19 +72,24 @@ pub struct PacketConfig {
 }
 
 impl PacketConfig {
+    /// Branchless desync-port membership test.
+    ///
+    /// The old form early-returned out of a length-bounded loop, which gave the
+    /// verifier one exit path per port slot at every call site. Accumulating
+    /// into `matched` over all `DESYNC_MAX_PORTS` slots (with the configured
+    /// length folded in as a mask) keeps a single exit and is 100% equivalent:
+    /// `desync_ports_len == 0` means "all ports" and matches everything.
     pub fn port_matches_desync(&self, port: u16) -> bool {
-        if self.desync_ports_len == 0 {
-            return true;
-        }
         let len = (self.desync_ports_len as usize).min(DESYNC_MAX_PORTS);
-        let mut i = 0;
-        while i < len {
-            if self.desync_ports[i] == port {
-                return true;
-            }
+        let mut matched = 0u32;
+        let mut i = 0usize;
+        while i < DESYNC_MAX_PORTS {
+            let in_range = (i < len) as u32;
+            let hit = (self.desync_ports[i] == port) as u32;
+            matched |= in_range & hit;
             i += 1;
         }
-        false
+        (matched | ((len == 0) as u32)) != 0
     }
 }
 
@@ -192,7 +197,48 @@ unsafe impl aya::Pod for Stats {}
 
 #[cfg(test)]
 mod tests {
-    use super::Stats;
+    use super::{PacketConfig, Stats, DESYNC_MAX_PORTS};
+
+    fn cfg_with_ports(ports: &[u16]) -> PacketConfig {
+        let mut cfg = PacketConfig::default();
+        let n = ports.len().min(DESYNC_MAX_PORTS);
+        cfg.desync_ports[..n].copy_from_slice(&ports[..n]);
+        cfg.desync_ports_len = n as u8;
+        cfg
+    }
+
+    #[test]
+    fn port_matches_desync_is_equivalent_to_early_exit_form() {
+        // Length 0 means "no port filter" and matches every port, including 0.
+        let all = PacketConfig {
+            desync_ports_len: 0,
+            desync_ports: [0; DESYNC_MAX_PORTS],
+            ..Default::default()
+        };
+        assert!(all.port_matches_desync(0));
+        assert!(all.port_matches_desync(80));
+        assert!(all.port_matches_desync(u16::MAX));
+
+        let cfg = cfg_with_ports(&[80, 443, 8080]);
+        assert!(cfg.port_matches_desync(80));
+        assert!(cfg.port_matches_desync(443));
+        assert!(cfg.port_matches_desync(8080));
+        assert!(!cfg.port_matches_desync(81));
+        assert!(!cfg.port_matches_desync(0));
+        assert!(!cfg.port_matches_desync(u16::MAX));
+
+        // Slots past `desync_ports_len` must not match.
+        let mut cfg = cfg_with_ports(&[80]);
+        cfg.desync_ports[1] = 443;
+        assert!(cfg.port_matches_desync(80));
+        assert!(!cfg.port_matches_desync(443));
+
+        // A configured length above the array capacity is clamped to 8 slots.
+        let mut cfg = cfg_with_ports(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        cfg.desync_ports_len = u8::MAX;
+        assert!(cfg.port_matches_desync(8));
+        assert!(!cfg.port_matches_desync(9));
+    }
 
     #[test]
     fn stats_accumulate_sums_all_fields() {

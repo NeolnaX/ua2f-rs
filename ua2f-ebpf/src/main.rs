@@ -2,7 +2,7 @@
 #![no_main]
 
 use aya_ebpf::{
-    bindings::{TC_ACT_OK, TC_ACT_SHOT},
+    bindings::{__sk_buff, TC_ACT_OK, TC_ACT_SHOT},
     helpers::{
         bpf_csum_diff, bpf_l3_csum_replace, bpf_l4_csum_replace, bpf_skb_load_bytes,
         bpf_skb_store_bytes,
@@ -28,6 +28,10 @@ const MAX_UA_REWRITE: usize = 127;
 const CSUM_WORDS_SMALL: usize = 8; // 32 bytes (pad <= 1 + ua_len <= 31)
 const CSUM_WORDS_FULL: usize = 33; // 132 bytes (pad <= 1 + ua_len <= 127)
 const CSUM_BUF_LEN: usize = CSUM_WORDS_FULL * 4;
+/// Real SYN segments carry at most ~8-10 TCP options in their 40 option bytes.
+/// 12 steps covers every conforming MSS/SACK/TS/WS list while keeping the
+/// verifier's simulated iteration count small.
+const TCP_OPT_MAX_STEPS: usize = 12;
 
 const FLAG_FOUND_UA: u32 = 1 << 0;
 const FLAG_FOUND_HDR_END: u32 = 1 << 1;
@@ -66,19 +70,28 @@ static SCRATCH: PerCpuArray<ScratchState> = PerCpuArray::with_max_entries(1, 0);
 #[map]
 static STATS: PerCpuArray<Stats> = PerCpuArray::with_max_entries(1, 0);
 
-#[inline(always)]
+#[inline(never)]
 fn is_intranet_ipv4(buf: &[u8; BUF_CAP]) -> bool {
     let b0 = pkt_at(buf, ETH_HDR_LEN + 16);
     let b1 = pkt_at(buf, ETH_HDR_LEN + 17);
-    b0 == 10
-        || b0 == 127
-        || b0 == 0
-        || b0 >= 224
-        || (b0 == 172 && (16..=31).contains(&b1))
-        || (b0 == 192 && b1 == 168)
-        || (b0 == 100 && (64..=127).contains(&b1))
-        || (b0 == 169 && b1 == 254)
-        || (b0 == 198 && (b1 == 18 || b1 == 19))
+    // Ranges are folded into masks; the function boundary keeps these exits
+    // out of the classifier's state space (the caller only sees one bool).
+    if b0 == 10 || b0 == 127 || b0 == 0 || b0 >= 224 {
+        return true;
+    }
+    if b0 == 172 && (b1 & 0xf0) == 16 {
+        return true;
+    }
+    if b0 == 192 && b1 == 168 {
+        return true;
+    }
+    if b0 == 100 && (b1 & 0xc0) == 64 {
+        return true;
+    }
+    if b0 == 169 && b1 == 254 {
+        return true;
+    }
+    b0 == 198 && (b1 == 18 || b1 == 19)
 }
 
 #[inline(always)]
@@ -129,6 +142,408 @@ fn write_csum_byte(words: &mut [u32; CSUM_WORDS_FULL], byte_idx: usize, val: u8)
         let base = words.as_mut_ptr() as *mut u8;
         unsafe { core::ptr::write_volatile(base.add(byte_idx), val) };
     }
+}
+
+/// Shared IPv4/IPv6 L4 SYN rewrite: initial TCP window + Timestamp option clear.
+///
+/// Emitted as a BPF-to-BPF static subprogram (`bpf-linker`, `BPF_PSEUDO_CALL`)
+/// so the IPv4 and IPv6 paths share one copy of the bytecode and the verifier
+/// only follows the call with the caller's already-narrowed register state.
+#[inline(never)]
+fn rewrite_tcp_syn_opts(
+    skb: *mut __sk_buff,
+    sc: &mut ScratchState,
+    pcfg: &PacketConfig,
+    l4_off: usize,
+    load_len: usize,
+) {
+    // Re-derive DOFF from the packet: BPF-to-BPF calls accept at most five
+    // arguments, and both call sites have already validated the header.
+    let tcp_doff = (((pkt_at(&sc.pkt, (l4_off + 12) & 0x1ff) >> 4) as usize) * 4) & 0x3c;
+    if pcfg.tcp_init_window > 0 {
+        let new_win_be = pcfg.tcp_init_window.to_be();
+        let old_win_be = u16::from_ne_bytes([
+            pkt_at(&sc.pkt, (l4_off + 14) & 0x1ff),
+            pkt_at(&sc.pkt, (l4_off + 15) & 0x1ff),
+        ]);
+        if old_win_be != new_win_be {
+            let stored = unsafe {
+                bpf_skb_store_bytes(
+                    skb,
+                    (l4_off + 14) as u32,
+                    &new_win_be as *const u16 as *const _,
+                    2,
+                    0,
+                )
+            };
+            if stored == 0 {
+                let csum_ok = unsafe {
+                    bpf_l4_csum_replace(
+                        skb,
+                        (l4_off + 16) as u32,
+                        old_win_be as u64,
+                        new_win_be as u64,
+                        2,
+                    )
+                } == 0;
+                if csum_ok {
+                    if let Some(stats) = STATS.get_ptr_mut(0) {
+                        unsafe { (*stats).tcp_win_rewritten += 1 };
+                    }
+                }
+            }
+        }
+    }
+
+    if pcfg.tcp_ts_clear == 0 || tcp_doff < 30 || l4_off + tcp_doff > load_len {
+        return;
+    }
+
+    let ts_off = find_tcp_ts_option(sc, l4_off, tcp_doff);
+    if ts_off < 20 || l4_off + ts_off + 10 > load_len {
+        return;
+    }
+
+    let pad = ts_off & 1;
+    // Only the 12-byte window consumed by `bpf_csum_diff` needs zeroing.
+    write_u32(&mut sc.old_csum[0], 0);
+    write_u32(&mut sc.old_csum[1], 0);
+    write_u32(&mut sc.old_csum[2], 0);
+
+    macro_rules! ts_byte {
+        ($k:expr) => {{
+            write_csum_byte(
+                &mut sc.old_csum,
+                pad + $k,
+                pkt_at(&sc.pkt, (l4_off + ts_off + $k) & 0x1ff),
+            );
+        }};
+    }
+    ts_byte!(0);
+    ts_byte!(1);
+    ts_byte!(2);
+    ts_byte!(3);
+    ts_byte!(4);
+    ts_byte!(5);
+    ts_byte!(6);
+    ts_byte!(7);
+    ts_byte!(8);
+    ts_byte!(9);
+
+    // The replacement is ten kind-1 (NOP) bytes at `pad..pad + 10`. Build the
+    // same 12-byte window that `bpf_csum_diff` consumes as constant words: for
+    // `pad == 0` it is ten `0x01` then two `0x00`; for `pad == 1` it is one
+    // `0x00`, ten `0x01`, then one `0x00`. This is byte-for-byte aligned with
+    // `sc.old_csum` above (ten TS bytes at `pad..pad + 10`, rest zero).
+    let new_buf: [u32; 3] = [
+        0x0101_0101u32.wrapping_sub(pad as u32), // pad=0: 0x01010101, pad=1: 0x01010100
+        0x0101_0101,
+        0x0000_0101u32 | ((pad as u32) << 16), // pad=0: [1,1,0,0], pad=1: [1,1,1,0]
+    ];
+    let diff = unsafe {
+        bpf_csum_diff(
+            sc.old_csum.as_mut_ptr(),
+            12,
+            new_buf.as_ptr() as *mut u32,
+            12,
+            0,
+        )
+    };
+    if diff >= 0 {
+        // Store the NOPs from a dedicated byte array: never offset a `u32`
+        // pointer by `pad` (that would scale by four and read past the stack
+        // object, injecting stray EOL bytes and corrupting the checksum).
+        let nops: [u8; 10] = [1u8; 10];
+        let stored = unsafe {
+            bpf_skb_store_bytes(
+                skb,
+                (l4_off + ts_off) as u32,
+                nops.as_ptr() as *const _,
+                10,
+                0,
+            )
+        };
+        if stored == 0 {
+            let csum_ok = unsafe {
+                bpf_l4_csum_replace(
+                    skb,
+                    (l4_off + 16) as u32,
+                    0,
+                    (diff as u32) as u64,
+                    0,
+                )
+            } == 0;
+            if csum_ok {
+                if let Some(stats) = STATS.get_ptr_mut(0) {
+                    unsafe { (*stats).tcp_ts_cleared += 1 };
+                }
+            }
+        }
+    }
+}
+
+/// Locate the TCP Timestamp option (kind 8, length 10) in a SYN's option area.
+///
+/// The scan cursor lives in `SCRATCH` (`sc.pad`) and is reloaded every
+/// iteration, exactly like the HTTP header scanner: the verifier then sees the
+/// same bounded state at the loop head each time and merges iterations instead
+/// of building a state tree over every `opt_i` value. The step is computed
+/// branchlessly (`kind == 1` -> 1 byte, otherwise the option length), and the
+/// loop is capped at `TCP_OPT_MAX_STEPS` so termination is trivially provable.
+#[inline(never)]
+fn find_tcp_ts_option(sc: &mut ScratchState, l4_off: usize, tcp_doff: usize) -> usize {
+    write_u32(&mut sc.pad, 20);
+    write_u32(&mut sc.ua_colon_after, 0);
+
+    let mut iter = 0usize;
+    while iter < TCP_OPT_MAX_STEPS {
+        let opt_i = (read_u32(&sc.pad) as usize) & 0x3f;
+        if opt_i >= tcp_doff {
+            break;
+        }
+        let kind = pkt_at(&sc.pkt, (l4_off + opt_i) & 0x1ff);
+        if kind == 0 {
+            break;
+        }
+        // Masked read: safe even when `opt_i + 1` is past the option area; the
+        // value is discarded by the `bad` check for non-NOP options.
+        let olen = pkt_at(&sc.pkt, (l4_off + opt_i + 1) & 0x1ff) as usize;
+        let is_nop = (kind == 1) as usize;
+        let mask = 0usize.wrapping_sub(is_nop);
+        let step = (olen & !mask) | (1 & mask);
+        let non_nop = 1usize - is_nop;
+        let bad = non_nop
+            & (((opt_i + 1) >= tcp_doff) as usize
+                | ((olen < 2) as usize)
+                | ((opt_i + olen) > tcp_doff) as usize);
+        if bad != 0 {
+            break;
+        }
+        let is_ts = non_nop & ((kind == 8) as usize) & ((step == 10) as usize);
+        if is_ts != 0 {
+            write_u32(&mut sc.ua_colon_after, opt_i as u32);
+            break;
+        }
+        write_u32(&mut sc.pad, (opt_i + step) as u32);
+        iter += 1;
+    }
+
+    (read_u32(&sc.ua_colon_after) as usize) & 0x3f
+}
+
+/// IPv4 L3 anti-detection rewrite (RFC 6864 IPID zeroing + TTL), kept out of
+/// line so the main classifier does not pay for both its branches inline.
+#[inline(never)]
+fn rewrite_ipv4_l3(
+    skb: *mut __sk_buff,
+    sc: &mut ScratchState,
+    pcfg: &PacketConfig,
+    proto: u8,
+    frag_flags: u16,
+) {
+    // RFC 6864: zeroing the IPID is only safe for atomic (DF=1, MF=0, offset=0)
+    // datagrams. Fragmented or DF=0 packets need a unique ID for reassembly.
+    if pcfg.ipid_zero != 0 && (frag_flags & 0x7fff) == 0x4000 {
+        let old_id_be = u16::from_ne_bytes([
+            pkt_at(&sc.pkt, ETH_HDR_LEN + 4),
+            pkt_at(&sc.pkt, ETH_HDR_LEN + 5),
+        ]);
+        if old_id_be != 0 {
+            let new_id: u16 = 0;
+            let stored = unsafe {
+                bpf_skb_store_bytes(
+                    skb,
+                    (ETH_HDR_LEN + 4) as u32,
+                    &new_id as *const u16 as *const _,
+                    2,
+                    0,
+                )
+            };
+            if stored == 0 {
+                let csum_ok = unsafe {
+                    bpf_l3_csum_replace(
+                        skb,
+                        (ETH_HDR_LEN + 10) as u32,
+                        old_id_be as u64,
+                        0,
+                        2,
+                    )
+                } == 0;
+                if csum_ok {
+                    if let Some(stats) = STATS.get_ptr_mut(0) {
+                        unsafe { (*stats).ipid_zeroed += 1 };
+                    }
+                }
+            }
+        }
+    }
+    if pcfg.ttl > 0 {
+        let wire_ttl = if pcfg.is_ingress != 0 {
+            pcfg.ttl.saturating_add(1)
+        } else {
+            pcfg.ttl
+        };
+        let cur_ttl = pkt_at(&sc.pkt, ETH_HDR_LEN + 8);
+        if cur_ttl >= MIN_REWRITE_TTL && cur_ttl != wire_ttl {
+            let old_word_be = u16::from_ne_bytes([cur_ttl, proto]);
+            let new_word_be = u16::from_ne_bytes([wire_ttl, proto]);
+            let stored = unsafe {
+                bpf_skb_store_bytes(
+                    skb,
+                    (ETH_HDR_LEN + 8) as u32,
+                    &wire_ttl as *const u8 as *const _,
+                    1,
+                    0,
+                )
+            };
+            if stored == 0 {
+                let csum_ok = unsafe {
+                    bpf_l3_csum_replace(
+                        skb,
+                        (ETH_HDR_LEN + 10) as u32,
+                        old_word_be as u64,
+                        new_word_be as u64,
+                        2,
+                    )
+                } == 0;
+                if csum_ok {
+                    if let Some(stats) = STATS.get_ptr_mut(0) {
+                        unsafe { (*stats).ttl_rewritten += 1 };
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Full IPv6 path: hop-limit rewrite, bounded extension-header walk, QUIC block,
+/// and the shared SYN window/Timestamp rewrite. Isolated as a static subprogram
+/// so the 4-step extension walk cannot multiply with the option scan.
+#[inline(never)]
+fn handle_ipv6(
+    skb: *mut __sk_buff,
+    sc: &mut ScratchState,
+    pcfg: &PacketConfig,
+    load_len: usize,
+) -> i32 {
+    if load_len < ETH_HDR_LEN + 40 {
+        return TC_ACT_OK;
+    }
+    if pcfg.bypass_intranet != 0 && is_intranet_ipv6(&sc.pkt) {
+        return TC_ACT_OK;
+    }
+    if pcfg.ttl > 0 {
+        let wire_ttl = if pcfg.is_ingress != 0 {
+            pcfg.ttl.saturating_add(1)
+        } else {
+            pcfg.ttl
+        };
+        let cur_hop = pkt_at(&sc.pkt, ETH_HDR_LEN + 7);
+        if cur_hop >= MIN_REWRITE_TTL && cur_hop != wire_ttl {
+            if unsafe {
+                bpf_skb_store_bytes(
+                    skb,
+                    (ETH_HDR_LEN + 7) as u32,
+                    &wire_ttl as *const u8 as *const _,
+                    1,
+                    0,
+                )
+            } == 0
+            {
+                if let Some(stats) = STATS.get_ptr_mut(0) {
+                    unsafe { (*stats).ttl_rewritten += 1 };
+                }
+            }
+        }
+    }
+
+    let ip6_payload_len = u16::from_be_bytes([
+        pkt_at(&sc.pkt, ETH_HDR_LEN + 4),
+        pkt_at(&sc.pkt, ETH_HDR_LEN + 5),
+    ]) as usize;
+
+    // Extension-walk state is parked in SCRATCH so each iteration reloads a
+    // fresh bounded scalar (same trick as the HTTP scanner) instead of carrying
+    // a distinct `l4_off`/`next_hdr` value per path.
+    write_u32(&mut sc.flags, pkt_at(&sc.pkt, ETH_HDR_LEN + 6) as u32);
+    write_u32(&mut sc.pad, (ETH_HDR_LEN + 40) as u32);
+    let mut ext_steps: usize = 0;
+    while ext_steps < 4 {
+        let next_hdr = (read_u32(&sc.flags) & 0xff) as u8;
+        if next_hdr == 0 || next_hdr == 43 || next_hdr == 60 {
+            let l4_off = (read_u32(&sc.pad) as usize) & 0x1ff;
+            if l4_off + 2 > load_len {
+                return TC_ACT_OK;
+            }
+            let ext_len = ((pkt_at(&sc.pkt, (l4_off + 1) & 0x1ff) as usize) + 1) * 8;
+            let next_off = l4_off + ext_len;
+            if next_off >= load_len {
+                return TC_ACT_OK;
+            }
+            write_u32(&mut sc.flags, pkt_at(&sc.pkt, l4_off & 0x1ff) as u32);
+            write_u32(&mut sc.pad, (next_off & 0x1ff) as u32);
+            ext_steps += 1;
+        } else if next_hdr == 44 {
+            let l4_off = (read_u32(&sc.pad) as usize) & 0x1ff;
+            if l4_off + 8 > load_len {
+                return TC_ACT_OK;
+            }
+            let frag_off = u16::from_be_bytes([
+                pkt_at(&sc.pkt, (l4_off + 2) & 0x1ff),
+                pkt_at(&sc.pkt, (l4_off + 3) & 0x1ff),
+            ]) & 0xfff8;
+            if frag_off != 0 {
+                // Non-initial fragment: no L4 header to inspect.
+                return TC_ACT_OK;
+            }
+            let next_off = l4_off + 8;
+            if next_off >= load_len {
+                return TC_ACT_OK;
+            }
+            write_u32(&mut sc.flags, pkt_at(&sc.pkt, l4_off & 0x1ff) as u32);
+            write_u32(&mut sc.pad, (next_off & 0x1ff) as u32);
+            ext_steps += 1;
+        } else {
+            break;
+        }
+    }
+    let next_hdr = (read_u32(&sc.flags) & 0xff) as u8;
+    let l4_off = (read_u32(&sc.pad) as usize) & 0x1ff;
+
+    if pcfg.block_quic != 0 && next_hdr == IPPROTO_UDP && l4_off + 8 <= load_len {
+        let dport = u16::from_be_bytes([
+            pkt_at(&sc.pkt, (l4_off + 2) & 0x1ff),
+            pkt_at(&sc.pkt, (l4_off + 3) & 0x1ff),
+        ]);
+        if dport == 443 {
+            if let Some(stats) = STATS.get_ptr_mut(0) {
+                unsafe { (*stats).quic_blocked += 1 };
+            }
+            return TC_ACT_SHOT;
+        }
+    }
+
+    if next_hdr == IPPROTO_TCP && l4_off + 20 <= load_len {
+        let tcp_doff =
+            (((pkt_at(&sc.pkt, (l4_off + 12) & 0x1ff) >> 4) as usize) * 4) & 0x3c;
+        if tcp_doff >= 20 {
+            let tcp_flags = pkt_at(&sc.pkt, (l4_off + 13) & 0x1ff);
+            let dport = u16::from_be_bytes([
+                pkt_at(&sc.pkt, (l4_off + 2) & 0x1ff),
+                pkt_at(&sc.pkt, (l4_off + 3) & 0x1ff),
+            ]);
+            if (tcp_flags & 0x12) == 0x02 && dport != 22 {
+                rewrite_tcp_syn_opts(skb, sc, pcfg, l4_off, load_len);
+                let ext_hdr_len = l4_off.saturating_sub(ETH_HDR_LEN + 40);
+                if ip6_payload_len <= ext_hdr_len + tcp_doff {
+                    unsafe {
+                        (*skb).mark = EBPF_SKB_MARK_BYPASS_EMPTY;
+                    }
+                }
+            }
+        }
+    }
+    TC_ACT_OK
 }
 
 #[classifier]
@@ -191,252 +606,7 @@ fn try_ua2f_tc_fastpath(ctx: &TcContext) -> Result<i32, i64> {
     let eth_proto = u16::from_be_bytes([pkt_at(&sc.pkt, 12), pkt_at(&sc.pkt, 13)]);
 
     if eth_proto == ETH_P_IPV6 {
-        if load_len < ETH_HDR_LEN + 40 {
-            return Ok(TC_ACT_OK);
-        }
-        let intranet = pcfg.bypass_intranet != 0 && is_intranet_ipv6(&sc.pkt);
-        if intranet {
-            return Ok(TC_ACT_OK);
-        }
-        if pcfg.ttl > 0 {
-            let wire_ttl = if pcfg.is_ingress != 0 {
-                pcfg.ttl.saturating_add(1)
-            } else {
-                pcfg.ttl
-            };
-            let cur_hop = pkt_at(&sc.pkt, ETH_HDR_LEN + 7);
-            if cur_hop >= MIN_REWRITE_TTL && cur_hop != wire_ttl {
-                if unsafe {
-                    bpf_skb_store_bytes(
-                        ctx.skb.skb,
-                        (ETH_HDR_LEN + 7) as u32,
-                        &wire_ttl as *const u8 as *const _,
-                        1,
-                        0,
-                    )
-                } == 0
-                {
-                    if let Some(stats) = STATS.get_ptr_mut(0) {
-                        unsafe { (*stats).ttl_rewritten += 1 };
-                    }
-                }
-            }
-        }
-
-        let ip6_payload_len = u16::from_be_bytes([
-            pkt_at(&sc.pkt, ETH_HDR_LEN + 4),
-            pkt_at(&sc.pkt, ETH_HDR_LEN + 5),
-        ]) as usize;
-        let mut next_hdr = pkt_at(&sc.pkt, ETH_HDR_LEN + 6);
-        let mut l4_off = ETH_HDR_LEN + 40;
-        let mut is_non_initial_frag = false;
-        let mut ext_steps: usize = 0;
-
-        // Bounded IPv6 extension-header walk: Hop-by-Hop (0), Routing (43), DestOpts (60)
-        // and Fragment (44). Every offset is masked and bounds-checked for the verifier.
-        while ext_steps < 4 {
-            if next_hdr == 0 || next_hdr == 43 || next_hdr == 60 {
-                if l4_off + 2 > load_len {
-                    return Ok(TC_ACT_OK);
-                }
-                let ext_len = ((pkt_at(&sc.pkt, (l4_off + 1) & 0x1ff) as usize) + 1) * 8;
-                let next_off = l4_off + ext_len;
-                if next_off >= load_len {
-                    return Ok(TC_ACT_OK);
-                }
-                next_hdr = pkt_at(&sc.pkt, l4_off & 0x1ff);
-                l4_off = next_off & 0x1ff;
-                ext_steps += 1;
-            } else if next_hdr == 44 {
-                if l4_off + 8 > load_len {
-                    return Ok(TC_ACT_OK);
-                }
-                let frag_off = u16::from_be_bytes([
-                    pkt_at(&sc.pkt, (l4_off + 2) & 0x1ff),
-                    pkt_at(&sc.pkt, (l4_off + 3) & 0x1ff),
-                ]) & 0xfff8;
-                if frag_off != 0 {
-                    is_non_initial_frag = true;
-                    break;
-                }
-                let next_off = l4_off + 8;
-                if next_off >= load_len {
-                    return Ok(TC_ACT_OK);
-                }
-                next_hdr = pkt_at(&sc.pkt, l4_off & 0x1ff);
-                l4_off = next_off & 0x1ff;
-                ext_steps += 1;
-            } else {
-                break;
-            }
-        }
-        if is_non_initial_frag {
-            return Ok(TC_ACT_OK);
-        }
-
-        if pcfg.block_quic != 0
-            && next_hdr == IPPROTO_UDP
-            && !is_non_initial_frag
-            && l4_off + 8 <= load_len
-        {
-            let dport = u16::from_be_bytes([
-                pkt_at(&sc.pkt, (l4_off + 2) & 0x1ff),
-                pkt_at(&sc.pkt, (l4_off + 3) & 0x1ff),
-            ]);
-            if dport == 443 {
-                if let Some(stats) = STATS.get_ptr_mut(0) {
-                    unsafe { (*stats).quic_blocked += 1 };
-                }
-                return Ok(TC_ACT_SHOT);
-            }
-        }
-
-        if !intranet && next_hdr == IPPROTO_TCP && l4_off + 20 <= load_len {
-            let tcp_doff =
-                (((pkt_at(&sc.pkt, (l4_off + 12) & 0x1ff) >> 4) as usize) * 4) & 0x3c;
-            if tcp_doff >= 20 {
-                let tcp_flags = pkt_at(&sc.pkt, (l4_off + 13) & 0x1ff);
-                let dport = u16::from_be_bytes([
-                    pkt_at(&sc.pkt, (l4_off + 2) & 0x1ff),
-                    pkt_at(&sc.pkt, (l4_off + 3) & 0x1ff),
-                ]);
-                if (tcp_flags & 0x12) == 0x02 && dport != 22 {
-                    if pcfg.tcp_init_window > 0 {
-                        let new_win_be = pcfg.tcp_init_window.to_be();
-                        let old_win_be = u16::from_ne_bytes([
-                            pkt_at(&sc.pkt, (l4_off + 14) & 0x1ff),
-                            pkt_at(&sc.pkt, (l4_off + 15) & 0x1ff),
-                        ]);
-                        if old_win_be != new_win_be {
-                            if unsafe {
-                                bpf_skb_store_bytes(
-                                    ctx.skb.skb,
-                                    (l4_off + 14) as u32,
-                                    &new_win_be as *const u16 as *const _,
-                                    2,
-                                    0,
-                                )
-                            } == 0
-                            {
-                                if unsafe {
-                                    bpf_l4_csum_replace(
-                                        ctx.skb.skb,
-                                        (l4_off + 16) as u32,
-                                        old_win_be as u64,
-                                        new_win_be as u64,
-                                        2,
-                                    )
-                                } == 0
-                                {
-                                    if let Some(stats) = STATS.get_ptr_mut(0) {
-                                        unsafe { (*stats).tcp_win_rewritten += 1 };
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if pcfg.tcp_ts_clear != 0
-                        && tcp_doff >= 30
-                        && l4_off + tcp_doff <= load_len
-                    {
-                        let mut opt_i = 20usize;
-                        let mut iter = 0usize;
-                        let mut ts_off = 0usize;
-                        while iter < 16 {
-                            if opt_i >= tcp_doff {
-                                break;
-                            }
-                            let kind = pkt_at(&sc.pkt, (l4_off + opt_i) & 0x1ff);
-                            if kind == 0 {
-                                break;
-                            }
-                            if kind == 1 {
-                                opt_i += 1;
-                                iter += 1;
-                                continue;
-                            }
-                            if opt_i + 1 >= tcp_doff {
-                                break;
-                            }
-                            let olen =
-                                pkt_at(&sc.pkt, (l4_off + opt_i + 1) & 0x1ff) as usize;
-                            if olen < 2 || opt_i + olen > tcp_doff {
-                                break;
-                            }
-                            if kind == 8 && olen == 10 {
-                                ts_off = opt_i;
-                                break;
-                            }
-                            opt_i += olen;
-                            iter += 1;
-                        }
-                        if ts_off >= 20 && l4_off + ts_off + 10 <= load_len {
-                            let pad = ts_off & 1;
-                            let mut w = 0usize;
-                            while w < CSUM_WORDS_SMALL {
-                                write_u32(&mut sc.old_csum[w], 0);
-                                write_u32(&mut sc.new_csum[w], 0);
-                                w += 1;
-                            }
-                            let mut k = 0usize;
-                            while k < 10 {
-                                write_csum_byte(
-                                    &mut sc.old_csum,
-                                    pad + k,
-                                    pkt_at(&sc.pkt, (l4_off + ts_off + k) & 0x1ff),
-                                );
-                                write_csum_byte(&mut sc.new_csum, pad + k, 1);
-                                k += 1;
-                            }
-                            let diff = unsafe {
-                                bpf_csum_diff(
-                                    sc.old_csum.as_ptr() as *mut u32,
-                                    12,
-                                    sc.new_csum.as_ptr() as *mut u32,
-                                    12,
-                                    0,
-                                )
-                            };
-                            if diff >= 0 {
-                                let nops: [u8; 10] = [1; 10];
-                                if unsafe {
-                                    bpf_skb_store_bytes(
-                                        ctx.skb.skb,
-                                        (l4_off + ts_off) as u32,
-                                        nops.as_ptr() as *const _,
-                                        10,
-                                        0,
-                                    )
-                                } == 0
-                                {
-                                    if unsafe {
-                                        bpf_l4_csum_replace(
-                                            ctx.skb.skb,
-                                            (l4_off + 16) as u32,
-                                            0,
-                                            (diff as u32) as u64,
-                                            0,
-                                        )
-                                    } == 0
-                                    {
-                                        if let Some(stats) = STATS.get_ptr_mut(0) {
-                                            unsafe { (*stats).tcp_ts_cleared += 1 };
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    let ext_hdr_len = l4_off - ETH_HDR_LEN - 40;
-                    if ip6_payload_len <= ext_hdr_len + tcp_doff {
-                        unsafe {
-                            (*ctx.skb.skb).mark = EBPF_SKB_MARK_BYPASS_EMPTY;
-                        }
-                    }
-                }
-            }
-        }
-        return Ok(TC_ACT_OK);
+        return Ok(handle_ipv6(ctx.skb.skb, sc, &pcfg, load_len));
     }
 
     if eth_proto != ETH_P_IP {
@@ -482,79 +652,7 @@ fn try_ua2f_tc_fastpath(ctx: &TcContext) -> Result<i32, i64> {
     }
 
     if !intranet {
-        // RFC 6864: zeroing the IPID is only safe for atomic (DF=1, MF=0, offset=0)
-        // datagrams. Fragmented or DF=0 packets need a unique ID for reassembly.
-        if pcfg.ipid_zero != 0 && (frag_flags & 0x7fff) == 0x4000 {
-            let old_id_be = u16::from_ne_bytes([
-                pkt_at(&sc.pkt, ETH_HDR_LEN + 4),
-                pkt_at(&sc.pkt, ETH_HDR_LEN + 5),
-            ]);
-            if old_id_be != 0 {
-                let new_id: u16 = 0;
-                let stored = unsafe {
-                    bpf_skb_store_bytes(
-                        ctx.skb.skb,
-                        (ETH_HDR_LEN + 4) as u32,
-                        &new_id as *const u16 as *const _,
-                        2,
-                        0,
-                    )
-                };
-                if stored == 0 {
-                    let csum_ok = unsafe {
-                        bpf_l3_csum_replace(
-                            ctx.skb.skb,
-                            (ETH_HDR_LEN + 10) as u32,
-                            old_id_be as u64,
-                            0,
-                            2,
-                        )
-                    } == 0;
-                    if csum_ok {
-                        if let Some(stats) = STATS.get_ptr_mut(0) {
-                            unsafe { (*stats).ipid_zeroed += 1 };
-                        }
-                    }
-                }
-            }
-        }
-        if pcfg.ttl > 0 {
-            let wire_ttl = if pcfg.is_ingress != 0 {
-                pcfg.ttl.saturating_add(1)
-            } else {
-                pcfg.ttl
-            };
-            let cur_ttl = pkt_at(&sc.pkt, ETH_HDR_LEN + 8);
-            if cur_ttl >= MIN_REWRITE_TTL && cur_ttl != wire_ttl {
-                let old_word_be = u16::from_ne_bytes([cur_ttl, proto]);
-                let new_word_be = u16::from_ne_bytes([wire_ttl, proto]);
-                let stored = unsafe {
-                    bpf_skb_store_bytes(
-                        ctx.skb.skb,
-                        (ETH_HDR_LEN + 8) as u32,
-                        &wire_ttl as *const u8 as *const _,
-                        1,
-                        0,
-                    )
-                };
-                if stored == 0 {
-                    let csum_ok = unsafe {
-                        bpf_l3_csum_replace(
-                            ctx.skb.skb,
-                            (ETH_HDR_LEN + 10) as u32,
-                            old_word_be as u64,
-                            new_word_be as u64,
-                            2,
-                        )
-                    } == 0;
-                    if csum_ok {
-                        if let Some(stats) = STATS.get_ptr_mut(0) {
-                            unsafe { (*stats).ttl_rewritten += 1 };
-                        }
-                    }
-                }
-            }
-        }
+        rewrite_ipv4_l3(ctx.skb.skb, sc, &pcfg, proto, frag_flags);
     }
 
     // Non-initial fragments have no L4 header; never parse or rewrite TCP fields.
@@ -584,124 +682,7 @@ fn try_ua2f_tc_fastpath(ctx: &TcContext) -> Result<i32, i64> {
             let fhash = hash_ipv4_flow(&sc.pkt, tcp_off);
             let _ = FLOW_DESYNC.insert(&fhash, &0u32, 0);
         }
-        if pcfg.tcp_init_window > 0 {
-            let new_win_be = pcfg.tcp_init_window.to_be();
-            let old_win_be = u16::from_ne_bytes([
-                pkt_at(&sc.pkt, tcp_off + 14),
-                pkt_at(&sc.pkt, tcp_off + 15),
-            ]);
-            if old_win_be != new_win_be {
-                let stored = unsafe {
-                    bpf_skb_store_bytes(
-                        ctx.skb.skb,
-                        (tcp_off + 14) as u32,
-                        &new_win_be as *const u16 as *const _,
-                        2,
-                        0,
-                    )
-                };
-                if stored == 0 {
-                    let csum_ok = unsafe {
-                        bpf_l4_csum_replace(
-                            ctx.skb.skb,
-                            (tcp_off + 16) as u32,
-                            old_win_be as u64,
-                            new_win_be as u64,
-                            2,
-                        )
-                    } == 0;
-                    if csum_ok {
-                        if let Some(stats) = STATS.get_ptr_mut(0) {
-                            unsafe { (*stats).tcp_win_rewritten += 1 };
-                        }
-                    }
-                }
-            }
-        }
-        if pcfg.tcp_ts_clear != 0 && tcp_doff >= 30 && tcp_off + tcp_doff <= load_len {
-            let mut opt_i = 20usize;
-            let mut iter = 0usize;
-            let mut ts_off = 0usize;
-            while iter < 16 {
-                if opt_i >= tcp_doff {
-                    break;
-                }
-                let kind = pkt_at(&sc.pkt, tcp_off + opt_i);
-                if kind == 0 {
-                    break;
-                }
-                if kind == 1 {
-                    opt_i += 1;
-                    iter += 1;
-                    continue;
-                }
-                if opt_i + 1 >= tcp_doff {
-                    break;
-                }
-                let olen = pkt_at(&sc.pkt, tcp_off + opt_i + 1) as usize;
-                if olen < 2 || opt_i + olen > tcp_doff {
-                    break;
-                }
-                if kind == 8 && olen == 10 {
-                    ts_off = opt_i;
-                    break;
-                }
-                opt_i += olen;
-                iter += 1;
-            }
-            if ts_off >= 20 && tcp_off + ts_off + 10 <= load_len {
-                let pad = ts_off & 1;
-                let mut w = 0usize;
-                while w < CSUM_WORDS_SMALL {
-                    write_u32(&mut sc.old_csum[w], 0);
-                    write_u32(&mut sc.new_csum[w], 0);
-                    w += 1;
-                }
-                let mut k = 0usize;
-                while k < 10 {
-                    write_csum_byte(&mut sc.old_csum, pad + k, pkt_at(&sc.pkt, tcp_off + ts_off + k));
-                    write_csum_byte(&mut sc.new_csum, pad + k, 1);
-                    k += 1;
-                }
-                let diff = unsafe {
-                    bpf_csum_diff(
-                        sc.old_csum.as_ptr() as *mut u32,
-                        12,
-                        sc.new_csum.as_ptr() as *mut u32,
-                        12,
-                        0,
-                    )
-                };
-                if diff >= 0 {
-                    let nops: [u8; 10] = [1; 10];
-                    let stored = unsafe {
-                        bpf_skb_store_bytes(
-                            ctx.skb.skb,
-                            (tcp_off + ts_off) as u32,
-                            nops.as_ptr() as *const _,
-                            10,
-                            0,
-                        )
-                    };
-                    if stored == 0 {
-                        let csum_ok = unsafe {
-                            bpf_l4_csum_replace(
-                                ctx.skb.skb,
-                                (tcp_off + 16) as u32,
-                                0,
-                                (diff as u32) as u64,
-                                0,
-                            )
-                        } == 0;
-                        if csum_ok {
-                            if let Some(stats) = STATS.get_ptr_mut(0) {
-                                unsafe { (*stats).tcp_ts_cleared += 1 };
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        rewrite_tcp_syn_opts(ctx.skb.skb, sc, &pcfg, tcp_off, load_len);
         // Pure SYNs carry no UA to rewrite, but only bypass NFQUEUE when the IPv4
         // total length proves the segment is payload-free. GSO/TSO may leave
         // ip_tot_len == 0, which cannot prove that, and a TFO SYN with payload

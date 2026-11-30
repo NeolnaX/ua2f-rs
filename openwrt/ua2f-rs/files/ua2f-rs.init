@@ -12,6 +12,9 @@ EBPF_OBJ="${UA2F_EBPF_OBJ:-/usr/lib/ua2f-rs/ua2f-ebpf}"
 RUNTIME_NFT="${UA2F_RUNTIME_NFT:-/var/run/ua2f-rs.nft}"
 FW4_PATCHED_FLAG="${UA2F_FW4_PATCHED_FLAG:-/var/run/ua2f-rs.fw4_patched}"
 SYSFS_NET_ROOT="${UA2F_SYSFS_NET:-/sys/class/net}"
+RECONCILE_PID_FILE="${UA2F_RECONCILE_PID_FILE:-/var/run/ua2f-rs.reconcile.pid}"
+RECONCILE_TOKEN_FILE="${UA2F_RECONCILE_TOKEN_FILE:-/var/run/ua2f-rs.reconcile.token}"
+RECONCILE_SEQ=0
 
 log_msg() {
 	local level="$1"
@@ -40,6 +43,116 @@ is_valid_iface() {
 		.|..) return 1 ;;
 		*[!A-Za-z0-9._@-]*) return 1 ;;
 	esac
+	return 0
+}
+
+# Resolve the kernel ifindex of an interface from sysfs. UA2F_SYS_NET_DIR
+# mirrors the UA2F_SYSFS_NET override used by the sandboxed tests.
+iface_ifindex() {
+	local iface="$1"
+	local ifindex_path="${UA2F_SYS_NET_DIR:-$SYSFS_NET_ROOT}/${iface}/ifindex"
+	local ifindex=""
+
+	is_valid_iface "$iface" || return 1
+	[ -r "$ifindex_path" ] || return 1
+	ifindex="$(cat "$ifindex_path" 2>/dev/null)" || return 1
+	is_uint "$ifindex" || return 1
+	printf '%s\n' "$ifindex"
+}
+
+# List all live ua2f-core PIDs. Used to remember the previous daemon
+# generation during a hot restart so its TCX/tc attachment is never mistaken
+# for the new instance's attachment.
+list_ua2f_core_pids() {
+	local proc_root="${UA2F_PROC_DIR:-/proc}"
+	local comm pid out=""
+
+	[ -d "$proc_root" ] || return 0
+	for comm in "$proc_root"/[0-9]*/comm; do
+		[ -r "$comm" ] || continue
+		[ "$(cat "$comm" 2>/dev/null)" = "ua2f-core" ] || continue
+		pid="${comm%/comm}"
+		pid="${pid##*/}"
+		is_uint "$pid" || continue
+		out="${out}${out:+ }${pid}"
+	done
+	[ -n "$out" ] && printf '%s\n' "$out"
+	return 0
+}
+
+# TCX BPF links (Linux 6.6+, Aya 0.13) never show up in `tc filter show`; they
+# live only as BPF link fds held by the loading process. Scan ua2f-core's
+# fdinfo for a TCX link on our ifindex whose attach_type is ingress (46), not
+# egress (47) and not any other link type. PIDs in $exclude_pids belong to the
+# previous daemon generation and never prove that the new instance attached.
+ebpf_tcx_link_attached() {
+	local lan_iface="$1"
+	local exclude_pids="${2:-}"
+	local proc_root="${UA2F_PROC_DIR:-/proc}"
+	local ifindex=""
+	local comm fdinfo pid old_pid skip
+
+	is_valid_iface "$lan_iface" || return 1
+	[ -d "$proc_root" ] || return 1
+	ifindex="$(iface_ifindex "$lan_iface")" || return 1
+	[ -n "$ifindex" ] || return 1
+
+	for comm in "$proc_root"/[0-9]*/comm; do
+		[ -r "$comm" ] || continue
+		[ "$(cat "$comm" 2>/dev/null)" = "ua2f-core" ] || continue
+		pid="${comm%/comm}"
+		pid="${pid##*/}"
+		skip=0
+		for old_pid in $exclude_pids; do
+			if [ "$pid" = "$old_pid" ]; then
+				skip=1
+				break
+			fi
+		done
+		[ "$skip" -eq 1 ] && continue
+		for fdinfo in "${comm%/comm}"/fdinfo/*; do
+			[ -r "$fdinfo" ] || continue
+			grep -Eq "^link_type:[[:space:]]*tcx[[:space:]]*$" "$fdinfo" 2>/dev/null || continue
+			grep -Eq "^ifindex:[[:space:]]*${ifindex}[[:space:]]*$" "$fdinfo" 2>/dev/null || continue
+			grep -Eq '^attach_type:[[:space:]]*46([[:space:]]|$)' "$fdinfo" 2>/dev/null || continue
+			return 0
+		done
+	done
+	return 1
+}
+
+# Verify that the ua2f eBPF TC classifier is *actually* attached right now.
+# A static [ -s "$EBPF_OBJ" ] only proves the ELF exists; ua2f-core may still
+# have failed to load it (verifier rejection, old kernel, clsact attach error)
+# and fallen back to pure NFQUEUE. Prefer TCX link fdinfo probing, then fall
+# back to legacy cls_bpf, matching only our own program names so that an
+# unrelated BPF filter (e.g. bridger_input) is never mistaken for ua2f.
+ebpf_tc_attached() {
+	local lan_iface="$1"
+	local exclude_pids="${2:-}"
+	local proc_root="${UA2F_PROC_DIR:-/proc}"
+	local tc_out="" pid
+
+	is_valid_iface "$lan_iface" || return 1
+
+	if ebpf_tcx_link_attached "$lan_iface" "$exclude_pids"; then
+		return 0
+	fi
+
+	# The legacy tc filter may still be the one installed by the previous
+	# daemon. Until every excluded old PID has exited, `tc filter show` cannot
+	# prove that the new instance attached; report "not attached" and let the
+	# caller retry after those PIDs are gone.
+	for pid in $exclude_pids; do
+		if [ -d "$proc_root/$pid" ]; then
+			return 1
+		fi
+	done
+
+	command -v tc >/dev/null 2>&1 || return 1
+	tc_out="$(tc filter show dev "$lan_iface" ingress 2>/dev/null)" || return 1
+	printf '%s\n' "$tc_out" |
+		grep -Eq '(^|[^A-Za-z0-9_-])(ua2f_tc_fastpath|ua2f-ebpf)([^A-Za-z0-9_-]|$)' || return 1
 	return 0
 }
 
@@ -512,6 +625,7 @@ read_and_validate_core_uci() {
 }
 
 apply_uci_firewall() {
+	local force_ebpf_inactive="${1:-0}"
 	local queues queue_start queue_end lan_iface bypass_443 bypass_intranet flow_offload flow_devices
 	local ebpf_enabled ebpf_dir ttl ipid_zero tcp_ts_clear tcp_win block_quic
 	local desync_reorder desync_reorder_bytes desync_reorder_packets desync_inject desync_inject_ttl desync_ports
@@ -538,8 +652,14 @@ apply_uci_firewall() {
 	if [ "$tcp_win" -gt 0 ]; then
 		has_l3_l4=1
 	fi
-	if [ "$ebpf_enabled" -eq 1 ] && [ "$ebpf_dir" = "ingress" ] && [ -s "$EBPF_OBJ" ]; then
-		ebpf_active=1
+	if [ "$force_ebpf_inactive" != "1" ] &&
+		[ "$ebpf_enabled" -eq 1 ] && [ "$ebpf_dir" = "ingress" ] && [ -s "$EBPF_OBJ" ]; then
+		# Fail closed: only keep bypass_443 when the TC program is provably
+		# attached. Otherwise ua2f-core is (or will fall back to) pure NFQUEUE,
+		# and letting TCP/443 bypass NFQUEUE would silently skip L3/L4 rewrite.
+		if ebpf_tc_attached "$lan_iface"; then
+			ebpf_active=1
+		fi
 	fi
 
 	if [ "$bypass_443" = "1" ]; then
@@ -561,13 +681,144 @@ apply_uci_firewall() {
 	setup_firewall "$queue_start" "$queue_end" "$bypass_443" "$bypass_intranet" "$flow_offload" "$flow_devices" "$lan_iface" "$block_quic" "$desync_inject" "$desync_inject_skip_443"
 }
 
+reconcile_token_valid() {
+	[ -n "$1" ] || return 1
+	[ -f "$RECONCILE_TOKEN_FILE" ] || return 1
+	[ "$(cat "$RECONCILE_TOKEN_FILE" 2>/dev/null)" = "$1" ]
+}
+
+# Invalidate the current generation and kill any in-flight reconcile child.
+# The token is removed *before* the kill so that even a child that survives the
+# signal (or was forked just before the kill) refuses to reload the firewall.
+cancel_reconcile() {
+	local pid=""
+
+	if [ -f "$RECONCILE_PID_FILE" ]; then
+		pid="$(cat "$RECONCILE_PID_FILE" 2>/dev/null)"
+	fi
+	rm -f "$RECONCILE_TOKEN_FILE"
+	case "$pid" in
+		''|*[!0-9]*) ;;
+		*) kill "$pid" 2>/dev/null || true ;;
+	esac
+	rm -f "$RECONCILE_PID_FILE"
+}
+
+reconcile_max_tries() {
+	local tries="${UA2F_RECONCILE_TRIES:-25}"
+
+	case "$tries" in
+		''|*[!0-9]*) tries=25 ;;
+	esac
+	[ "$tries" -ge 1 ] || tries=1
+	printf '%s\n' "$tries"
+}
+
+wait_ebpf_tc_attached() {
+	local lan_iface="$1"
+	local token="${2:-}"
+	local exclude_pids="${3:-}"
+	local delay="${UA2F_RECONCILE_DELAY:-1}"
+	local tries=""
+	local attempt=1
+
+	tries="$(reconcile_max_tries)"
+	case "$delay" in
+		''|*[!0-9]*) delay=1 ;;
+	esac
+	while [ "$attempt" -le "$tries" ]; do
+		if ebpf_tc_attached "$lan_iface" "$exclude_pids"; then
+			return 0
+		fi
+		if [ -n "$token" ] && ! reconcile_token_valid "$token"; then
+			return 2
+		fi
+		[ "$attempt" -lt "$tries" ] || break
+		sleep "$delay" 2>/dev/null || true
+		attempt=$((attempt + 1))
+	done
+	return 1
+}
+
+# Post-start reconciliation: ua2f-core was just queued by procd, so the TC
+# classifier may not be attached yet when apply_uci_firewall() runs. Poll for a
+# short window; if it attaches, reload the firewall to restore bypass_443=1
+# (443 then flows through eBPF). If it never attaches, keep the safe
+# bypass_443=0 NFQUEUE path and warn instead of silently dropping L3/L4 rewriting.
+reconcile_ebpf_firewall() {
+	local lan_iface="$1"
+	local token="${2:-}"
+	local exclude_pids="${3:-}"
+	local rc=0
+	local tries=""
+
+	if [ -n "$token" ] && ! reconcile_token_valid "$token"; then
+		return 0
+	fi
+	wait_ebpf_tc_attached "$lan_iface" "$token" "$exclude_pids"
+	rc=$?
+	if [ "$rc" -eq 2 ]; then
+		return 0
+	fi
+	if [ "$rc" -ne 0 ]; then
+		tries="$(reconcile_max_tries)"
+		log_msg warn "eBPF TC program 'ua2f_tc_fastpath' not attached on '${lan_iface}' after ${tries} attempts; keeping bypass_443=0 and TCP/443 on NFQUEUE"
+		# Defensive fail-closed fallback: never leave bypass_443=1 behind when
+		# the new instance failed to attach its TC program.
+		if [ -n "$token" ] && ! reconcile_token_valid "$token"; then
+			return 0
+		fi
+		apply_uci_firewall 1 || log_msg warn "failed to enforce fail-closed firewall after eBPF reconcile timeout"
+		return 1
+	fi
+	# Re-check the generation immediately before the side effect.
+	if [ -n "$token" ] && ! reconcile_token_valid "$token"; then
+		return 0
+	fi
+	log_msg info "eBPF TC program attached on '${lan_iface}'; restoring bypass_443"
+	reload_fw
+}
+
+reconcile_background_child() {
+	local lan_iface="$1"
+	local token="$2"
+	local exclude_pids="${3:-}"
+	local mypid="" rc=0
+
+	# Redirection is opened by this shell process itself, so /proc/self/stat
+	# yields this background child's pid (unlike awk, whose /proc/self would
+	# resolve to the awk process).
+	if [ -r /proc/self/stat ]; then
+		read -r mypid _ < /proc/self/stat 2>/dev/null || mypid=""
+	fi
+	if [ -n "$mypid" ]; then
+		printf '%s\n' "$mypid" > "$RECONCILE_PID_FILE"
+	fi
+	reconcile_ebpf_firewall "$lan_iface" "$token" "$exclude_pids"
+	rc=$?
+	if [ -n "$mypid" ] && [ "$(cat "$RECONCILE_PID_FILE" 2>/dev/null)" = "$mypid" ]; then
+		rm -f "$RECONCILE_PID_FILE"
+	fi
+	return "$rc"
+}
+
 start_service() {
 	config_load ua2f_rs
+
+	# A new start invalidates any reconcile child left over from a previous
+	# invocation before it can touch the firewall with stale configuration.
+	cancel_reconcile
 
 	local enabled custom_ua queues queue_start queue_end lan_iface ebpf_enabled ebpf_dir handle_fw verbose
 	local bypass_intranet
 	local ttl ipid_zero tcp_ts_clear tcp_win block_quic
 	local desync_reorder desync_reorder_bytes desync_reorder_packets desync_inject desync_inject_ttl desync_ports
+	local has_l3_l4=0 bypass_443_orig=0 reconcile_token=""
+	local old_pids=""
+
+	# Remember the previous daemon generation before the new instance starts.
+	# Its TCX links / legacy tc filter must never be credited to the new PID.
+	old_pids="$(list_ua2f_core_pids)"
 
 	config_get_bool enabled main enabled 0
 	if [ "$enabled" -ne 1 ]; then
@@ -581,8 +832,22 @@ start_service() {
 	config_get_bool handle_fw main handle_fw 1
 	config_get_bool verbose main verbose 0
 
+	[ "$ttl" -gt 0 ] && has_l3_l4=1
+	[ "$ipid_zero" -eq 1 ] && has_l3_l4=1
+	[ "$tcp_ts_clear" -eq 1 ] && has_l3_l4=1
+	[ "$tcp_win" -gt 0 ] && has_l3_l4=1
+	config_get_bool bypass_443_orig main bypass_443 1
+
 	if [ "$handle_fw" -eq 1 ]; then
-		apply_uci_firewall || return 1
+		# On a hot restart the old TCX link is still visible while the new
+		# instance has not attached yet. Force fail-closed for the first pass so
+		# there is never an 11s window with bypass_443=1 but no eBPF fast path.
+		if [ "$ebpf_enabled" -eq 1 ] && [ "$ebpf_dir" = "ingress" ] &&
+			[ -s "$EBPF_OBJ" ] && [ "$has_l3_l4" -eq 1 ]; then
+			apply_uci_firewall 1 || return 1
+		else
+			apply_uci_firewall 0 || return 1
+		fi
 	else
 		cleanup_firewall
 	fi
@@ -629,6 +894,22 @@ start_service() {
 	procd_set_param stdout 1
 	procd_set_param stderr 1
 	procd_close_instance
+
+	# At boot apply_uci_firewall() runs before ua2f-core has loaded the TC
+	# classifier, so it deliberately keeps bypass_443=0. Reconcile shortly after
+	# procd starts the daemon: restore bypass_443=1 if (and only if) the TC
+	# program is actually attached, otherwise keep the safe NFQUEUE path.
+	if [ "$handle_fw" -eq 1 ] && [ "$ebpf_enabled" -eq 1 ] && [ "$ebpf_dir" = "ingress" ] &&
+		[ -s "$EBPF_OBJ" ] && [ "$has_l3_l4" -eq 1 ] && [ "$bypass_443_orig" -eq 1 ]; then
+		RECONCILE_SEQ=$((RECONCILE_SEQ + 1))
+		reconcile_token="ua2f-rs.$$.${RECONCILE_SEQ}.$(date +%s 2>/dev/null || echo 0)"
+		printf '%s\n' "$reconcile_token" > "$RECONCILE_TOKEN_FILE"
+		if [ "${UA2F_RECONCILE_SYNC:-0}" = "1" ]; then
+			reconcile_ebpf_firewall "$lan_iface" "" "$old_pids" || true
+		else
+			( reconcile_background_child "$lan_iface" "$reconcile_token" "$old_pids" ) </dev/null >/dev/null 2>&1 &
+		fi
+	fi
 }
 
 reload_fw() {
@@ -645,6 +926,9 @@ reload_fw() {
 }
 
 stop_service() {
+	# Invalidate and kill any pending post-start reconcile first: a child still
+	# sleeping in the polling window must never reload the firewall after stop.
+	cancel_reconcile
 	cleanup_firewall
 }
 
