@@ -330,7 +330,7 @@ impl NfqSocket {
         send_to_kernel(self.fd, msg)?;
         recv_ack(self.fd)?;
 
-        // 2. Copy mode, maxlen, fail-open + conntrack flags
+        // 2. Copy mode, maxlen, and conntrack flags (fail closed).
         let seq = self.next_seq();
         let mut b = NlMsgBuilder::new(
             &mut cfg_buf,
@@ -345,9 +345,9 @@ impl NfqSocket {
         params[4] = NFQNL_COPY_PACKET;
         b.put_attr(NFQA_CFG_PARAMS, &params);
         b.put_u32_be(NFQA_CFG_QUEUE_MAXLEN, queue_maxlen);
-        // Do not set NFQA_CFG_F_FAIL_OPEN: nftables/iptables `--queue-bypass` already
-        // fails open when no daemon is bound, whereas FAIL_OPEN silently leaks unmodified
-        // HTTP User-Agents under multi-gigabit microbursts instead of letting TCP pacing work.
+        // Do not set NFQA_CFG_F_FAIL_OPEN: a full queue must drop rather than leak
+        // unmodified HTTP User-Agents. The managed nft rules also omit queue bypass,
+        // so an absent listener fails closed during startup, restart, and crashes.
         let flags = NFQA_CFG_F_CONNTRACK;
         b.put_u32_be(NFQA_CFG_FLAGS, flags);
         b.put_u32_be(NFQA_CFG_MASK, flags);

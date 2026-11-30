@@ -322,6 +322,17 @@ fn is_unspecified_or_loopback_v6(ip: &[u8; 16]) -> bool {
     ip.iter().all(|&b| b == 0) || (ip[..15].iter().all(|&b| b == 0) && ip[15] == 1)
 }
 
+// Avoid both representations of one's-complement zero and the correct checksum.
+// The two exceptional XOR inputs (0x5555/0xaaaa) use a second nonzero mask.
+fn invalid_tcp_checksum(correct: u16) -> u16 {
+    let candidate = correct ^ 0x5555;
+    if candidate == 0 || candidate == 0xffff {
+        correct ^ 0x5554
+    } else {
+        candidate
+    }
+}
+
 pub fn build_desync_inject_packet(
     synack_pkt: &[u8],
     ip: IpPacketInfo,
@@ -373,12 +384,7 @@ pub fn build_desync_inject_packet(
         write_fake_tcp_segment(synack_tcp, &mut out_buf[40..tot_len], FAKE_PAYLOAD);
 
         let tcp_csum = compute_tcp_checksum_ipv6(&src16, &dst16, &out_buf[40..tot_len]);
-        let bad_csum = tcp_csum ^ 0x5555;
-        let bad_csum = if bad_csum == tcp_csum || bad_csum == 0 {
-            tcp_csum ^ 0xffff
-        } else {
-            bad_csum
-        };
+        let bad_csum = invalid_tcp_checksum(tcp_csum);
         out_buf[56..58].copy_from_slice(&bad_csum.to_be_bytes());
         Some((tot_len, true, dst16))
     } else {
@@ -409,12 +415,7 @@ pub fn build_desync_inject_packet(
         let ip_csum = compute_ipv4_header_checksum(&out_buf[..20]);
         out_buf[10..12].copy_from_slice(&ip_csum.to_be_bytes());
         let tcp_csum = compute_tcp_checksum_ipv4(src4, dst4, &out_buf[20..tot_len]);
-        let bad_csum = tcp_csum ^ 0x5555;
-        let bad_csum = if bad_csum == tcp_csum || bad_csum == 0 {
-            tcp_csum ^ 0xffff
-        } else {
-            bad_csum
-        };
+        let bad_csum = invalid_tcp_checksum(tcp_csum);
         out_buf[36..38].copy_from_slice(&bad_csum.to_be_bytes());
 
         let mut dst16 = [0u8; 16];
@@ -1537,7 +1538,17 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "known edge: bad_csum ^ 0x5555 yields 0xffff when the correct TCP checksum is 0xaaaa"]
+    fn desync_invalid_checksum_exhaustive() {
+        for correct in 0..=u16::MAX {
+            let fake = invalid_tcp_checksum(correct);
+            assert!(
+                ![0, 0xffff, correct].contains(&fake),
+                "correct={correct:#06x}"
+            );
+        }
+    }
+
+    #[test]
     fn desync_inject_badsum_never_uses_ones_complement_zero() {
         let mut out = [0u8; 128];
 

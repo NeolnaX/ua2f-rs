@@ -29,6 +29,8 @@
 
 `verify_router.py` 与 `router_verify_server.rs` 提供定向实机回归：两种 eBPF 开关模式各验证普通请求、跨段 UA、流水线、HTTP/1.0 keep-alive、chunk 扩展、内网绕过、并发规则重载、改写后丢包重传和解析前丢包乱序。脚本会备份并恢复 UCI，仅清理自身命名的测试资源；测试依赖 SSH root、netns/nftables 和已编译的静态服务端。
 
+就绪探测会等待新 PID、配置指定的全部队列和匹配的 eBPF 参数，不把旧实例遗留的队列当成新实例就绪。探测单测可在本机运行 `python3 scripts/router_bench/test_verify_readiness.py`，不访问路由器。启用托管防火墙时，重启/崩溃恢复期间保护流量采用 fail-closed，允许短暂停顿或重连；显式停止服务仍恢复防火墙，详见 [服务生命周期说明](../../docs/service-lifecycle.md)。
+
 ## 快速使用
 
 ```bash

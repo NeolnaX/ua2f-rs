@@ -317,6 +317,73 @@ if reload_fw; then fail "atomic reload failure accepted"; fi
 assert_eq "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "$SAVED_RULESET" "failed reload retains old NFQUEUE table"
 
 # --- Test 2: discover_flow_devices with DSA bridge + PPPoE lower device + filtering ---
+for l3_option in ttl ipid_zero; do
+	for ebpf in 0 1; do
+		setup_sandbox "per_packet_${l3_option}_${ebpf}"
+		UCI_ebpf_enabled="$ebpf"
+		if [ "$l3_option" = ttl ]; then UCI_ttl=64; else UCI_ipid_zero=1; fi
+		start_service
+		RULES="$(cat "$SANDBOX/loaded_ua2f_rs.nft")"
+		assert_not_contains "$RULES" 'ct direction original ct mark 43 return' "L3 must inspect classified TCP too"
+		assert_contains "$RULES" 'meta l4proto udp ct direction original counter queue num 10010-10013' "L3 must inspect UDP"
+		assert_not_contains "$RULES" 'flow add' "L3 must not use flow offload"
+	done
+done
+
+setup_sandbox "ua_only_fastpaths"
+start_service
+RULES="$(cat "$SANDBOX/loaded_ua2f_rs.nft")"
+assert_contains "$RULES" 'ct direction original ct mark 43 return' "UA-only retains non-HTTP bypass"
+assert_contains "$RULES" 'tcp dport 443 return' "UA-only retains HTTPS bypass"
+assert_not_contains "$RULES" 'meta l4proto udp ct direction original counter queue' "UA-only does not queue UDP"
+assert_not_contains "$RULES" ' bypass' "missing NFQUEUE listeners must fail closed"
+assert_contains "$(cat "$FW4_CHAIN")" 'offload UDP' "UA-only retains UDP offload"
+
+# rc.common invokes our restart(), then its procd stop/start wrappers. Verify
+# dispatch survives the actual stop boundary, including a failed next start.
+stop() {
+	stop_service
+	[ -e "$SANDBOX/loaded_ua2f_rs.nft" ] || fail "restart removed dispatch during stop"
+	assert_not_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" ' bypass' "restart stop must fail closed"
+	printf 'stopped\n' >> "$SANDBOX/restart.log"
+}
+start() {
+	[ -e "$SANDBOX/loaded_ua2f_rs.nft" ] || fail "dispatch missing before new start"
+	[ "${MOCK_START_FAIL:-0}" -eq 0 ] || return 1
+	start_service
+}
+setup_sandbox "restart_retains_dispatch"
+start_service
+restart
+assert_contains "$(cat "$SANDBOX/restart.log")" stopped "restart calls stop wrapper"
+assert_not_contains "$(cat "$NFT_LOG")" 'nft delete table inet ua2f_rs' "restart never removes dispatch"
+MOCK_START_FAIL=1
+if restart; then fail "restart swallowed start failure"; fi
+[ -e "$SANDBOX/loaded_ua2f_rs.nft" ] || fail "failed restart must retain protection"
+MOCK_START_FAIL=0
+reload_service
+MOCK_NFT_ALL_FAIL=1
+STOP_COUNT="$(wc -l < "$SANDBOX/restart.log")"
+if restart; then fail "restart accepted failed safe-rule preflight"; fi
+assert_eq "$(wc -l < "$SANDBOX/restart.log")" "$STOP_COUNT" "failed preflight must not stop old daemon"
+MOCK_NFT_ALL_FAIL=0
+stop_service
+[ ! -e "$SANDBOX/loaded_ua2f_rs.nft" ] || fail "explicit stop must clean up"
+unset -f start stop
+
+# The new argument must survive both hardware and software fallback attempts.
+setup_sandbox "per_packet_fallback"
+MOCK_FW4_PRESENT=0
+MOCK_NFT_HW_FAIL=1
+MOCK_NFT_SW_FAIL=1
+setup_firewall 10010 10013 0 1 hardware 'eth0, eth1' br-lan 1 1 0 1
+RULES="$(cat "$SANDBOX/loaded_ua2f_rs.nft")"
+assert_not_contains "$RULES" 'ct direction original ct mark 43 return' "fallback keeps TCP L3 coverage"
+assert_contains "$RULES" 'meta l4proto udp ct direction original counter queue' "fallback keeps UDP L3 coverage"
+assert_not_contains "$RULES" ' bypass' "fallback queues fail closed"
+setup_firewall 10010 10013 1 1 none '' br-lan
+assert_not_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" 'meta l4proto udp ct direction original counter queue' "direct call does not inherit L3 state"
+
 setup_sandbox "discover"
 mkdir -p "$UA2F_SYSFS_NET/br-lan/brif/lan1" \
 	"$UA2F_SYSFS_NET/br-lan/brif/lan2" \
@@ -405,7 +472,7 @@ setup_sandbox "fresh_none"
 setup_firewall "10010" "10010" "1" "1" "none" "" "br-lan"
 assert_not_contains "$(cat "$FW4_CHAIN")" "flow offload @ft" "fresh none mode removes fw4 unconditional offload"
 [ -f "$UA2F_FW4_PATCHED_FLAG" ] || fail "fresh none mode marks FW4_PATCHED_FLAG when deleting fw4 offload rule"
-assert_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "queue num 10010 bypass" "single queue emits scalar queue num"
+assert_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "queue num 10010" "single queue emits scalar queue num"
 
 # --- Test 5: patch_fw4_flowtable insert failure preserves/restores fw4 offload ---
 setup_sandbox "fw4_insert_fail"
@@ -474,7 +541,7 @@ RUNTIME_NFT_CONTENT="$(cat "$SANDBOX/loaded_ua2f_rs.nft")"
 assert_not_contains "$(cat "$FW4_CHAIN")" "ua2f-rs-ft" "ttl/ipid_zero auto-downgrades flow_offload to none"
 assert_contains "$RUNTIME_NFT_CONTENT" "meta mark 0x200cf meta mark set 0 counter return" "clears desync inject skb mark"
 assert_contains "$RUNTIME_NFT_CONTENT" "udp dport 443 counter drop" "emits QUIC UDP/443 drop rule"
-assert_contains "$RUNTIME_NFT_CONTENT" 'oifname "br-lan" fib saddr type != local fib daddr type != local meta l4proto tcp ct direction reply tcp flags & (syn | ack) == (syn | ack) tcp sport != 22 counter queue num 10010-10013 bypass' "emits constrained reply-direction SYN-ACK queue rule for desync_inject"
+assert_contains "$RUNTIME_NFT_CONTENT" 'oifname "br-lan" fib saddr type != local fib daddr type != local meta l4proto tcp ct direction reply tcp flags & (syn | ack) == (syn | ack) tcp sport != 22 counter queue num 10010-10013' "emits constrained reply-direction SYN-ACK queue rule for desync_inject"
 assert_not_contains "$RUNTIME_NFT_CONTENT" "tcp sport != { 22, 443 }" "explicit desync_ports 443 keeps reply SYN-ACK rule focused on non-SSH traffic"
 REPLY_SYNACK_LINE="$(awk '/ct direction reply tcp flags/ {print NR; exit}' "$SANDBOX/loaded_ua2f_rs.nft")"
 OIFNAME_LINE="$(awk '/oifname \{/ {print NR; exit}' "$SANDBOX/loaded_ua2f_rs.nft")"
@@ -589,7 +656,7 @@ UCI_desync_ports="80"
 UCI_bypass_443=1
 start_service
 INJECT_NFT_CONTENT="$(cat "$SANDBOX/loaded_ua2f_rs.nft")"
-assert_contains "$INJECT_NFT_CONTENT" 'oifname "br-lan" fib saddr type != local fib daddr type != local meta l4proto tcp ct direction reply tcp flags & (syn | ack) == (syn | ack) tcp sport != { 22, 443 } counter queue num 10010-10013 bypass' "reply SYN-ACK injector excludes 443 when bypass_443 is requested"
+assert_contains "$INJECT_NFT_CONTENT" 'oifname "br-lan" fib saddr type != local fib daddr type != local meta l4proto tcp ct direction reply tcp flags & (syn | ack) == (syn | ack) tcp sport != { 22, 443 } counter queue num 10010-10013' "reply SYN-ACK injector excludes 443 when bypass_443 is requested"
 assert_contains "$INJECT_NFT_CONTENT" "tcp dport 443 return" "normal original-direction 443 traffic remains bypassed"
 
 # 10i: default (unset) desync_ports with bypass_443=1 also excludes 443 from reply SYN-ACKs
@@ -598,7 +665,7 @@ UCI_desync_inject=1
 UCI_bypass_443=1
 start_service
 DEFAULT_INJECT_NFT_CONTENT="$(cat "$SANDBOX/loaded_ua2f_rs.nft")"
-assert_contains "$DEFAULT_INJECT_NFT_CONTENT" 'oifname "br-lan" fib saddr type != local fib daddr type != local meta l4proto tcp ct direction reply tcp flags & (syn | ack) == (syn | ack) tcp sport != { 22, 443 } counter queue num 10010-10013 bypass' "default desync_ports excludes 443 from reply SYN-ACK injector when bypass_443=1"
+assert_contains "$DEFAULT_INJECT_NFT_CONTENT" 'oifname "br-lan" fib saddr type != local fib daddr type != local meta l4proto tcp ct direction reply tcp flags & (syn | ack) == (syn | ack) tcp sport != { 22, 443 } counter queue num 10010-10013' "default desync_ports excludes 443 from reply SYN-ACK injector when bypass_443=1"
 assert_contains "$DEFAULT_INJECT_NFT_CONTENT" "tcp dport 443 return" "default desync_ports keeps original-direction 443 bypass"
 
 # 10j: bypass_443=0 never excludes 443 from the reply SYN-ACK injector
@@ -607,7 +674,7 @@ UCI_desync_inject=1
 UCI_bypass_443=0
 start_service
 NO443_BYPASS_NFT_CONTENT="$(cat "$SANDBOX/loaded_ua2f_rs.nft")"
-assert_contains "$NO443_BYPASS_NFT_CONTENT" 'oifname "br-lan" fib saddr type != local fib daddr type != local meta l4proto tcp ct direction reply tcp flags & (syn | ack) == (syn | ack) tcp sport != 22 counter queue num 10010-10013 bypass' "reply SYN-ACK injector only excludes SSH when bypass_443=0"
+assert_contains "$NO443_BYPASS_NFT_CONTENT" 'oifname "br-lan" fib saddr type != local fib daddr type != local meta l4proto tcp ct direction reply tcp flags & (syn | ack) == (syn | ack) tcp sport != 22 counter queue num 10010-10013' "reply SYN-ACK injector only excludes SSH when bypass_443=0"
 assert_not_contains "$NO443_BYPASS_NFT_CONTENT" "tcp sport != { 22, 443 }" "bypass_443=0 does not suppress reply SYN-ACKs on 443"
 assert_not_contains "$NO443_BYPASS_NFT_CONTENT" "tcp dport 443 return" "bypass_443=0 leaves 443 in the injector path"
 

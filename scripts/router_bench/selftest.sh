@@ -28,6 +28,7 @@ bash -n "$SCRIPT_DIR/build.sh"
 bash -n "$SCRIPT_DIR/run_router_bench.sh"
 bash -n "$SCRIPT_DIR/selftest.sh"
 bash "$SCRIPT_DIR/test_lifecycle.sh"
+python3 "$SCRIPT_DIR/test_verify_readiness.py"
 PYTHONDONTWRITEBYTECODE=1 python3 -c "import ast, pathlib, sys; ast.parse(pathlib.Path(sys.argv[1]).read_text(encoding='utf-8'))" "$SCRIPT_DIR/render_report.py"
 # Also test run_router_bench.sh --dry-run (never touches router)
 "$SCRIPT_DIR/run_router_bench.sh" --dry-run --modes all >/dev/null
