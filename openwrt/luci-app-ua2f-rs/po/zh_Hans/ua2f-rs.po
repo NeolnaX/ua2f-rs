@@ -63,8 +63,8 @@ msgstr "打开 UA 检测网页"
 msgid "Enable eBPF TC Fast-Path"
 msgstr "启用 eBPF TC 内核快速路径"
 
-msgid "Rewrite single-packet HTTP GET/HEAD User-Agents directly in kernel TC hook (automatically falls back to NFQUEUE if unsupported)."
-msgstr "在内核 TC 钩子中直接改写单包 HTTP GET/HEAD 请求头（若内核或网卡不支持将自动回退至 NFQUEUE）。"
+msgid "Accelerate L3/L4 processing in kernel TC. HTTP User-Agent rewriting and SYN Timestamp parsing remain on the sequence-aware NFQUEUE path."
+msgstr "在内核 TC 中加速 L3/L4 处理。HTTP UA 改写及 SYN 时间戳选项解析统一由支持 TCP 序列跟踪的 NFQUEUE 完成。"
 
 msgid "LAN Interface"
 msgstr "LAN 接口"
@@ -102,8 +102,8 @@ msgstr "不对访问局域网/内网私有 IP（RFC1918/CGNAT）的流量进行 
 msgid "Flowtable Offload Mode"
 msgstr "流表加速卸载模式"
 
-msgid "Delay TCP offload until UA2F-RS classifies the connection as non-HTTP (mark 43) or rewritten HTTP close (mark 45), preventing premature SYN-ACK offload."
-msgstr "延迟 TCP 流表加速直至 UA2F-RS 将连接判定为非 HTTP（标记 43）或已完成改写的短连接（标记 45），防止 SYN-ACK 过早加速导致漏改。"
+msgid "Offload only confirmed non-HTTP connections (mark 43). HTTP connections stay on the CPU path so retransmitted User-Agents are also rewritten."
+msgstr "仅将已确认的非 HTTP 连接（标记 43）交给流表加速。HTTP 连接保留在 CPU 路径，确保重传报文中的 UA 也被改写。"
 
 msgid "Auto (Coordinate with fw4 / HW PPE -> SW fallback)"
 msgstr "自动（联动 fw4 加速 / 优先硬件 PPE 并自动回退软件加速）"

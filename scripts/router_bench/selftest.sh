@@ -27,6 +27,7 @@ echo "==> [1/5] Shell & Python syntax checks..."
 bash -n "$SCRIPT_DIR/build.sh"
 bash -n "$SCRIPT_DIR/run_router_bench.sh"
 bash -n "$SCRIPT_DIR/selftest.sh"
+bash "$SCRIPT_DIR/test_lifecycle.sh"
 PYTHONDONTWRITEBYTECODE=1 python3 -c "import ast, pathlib, sys; ast.parse(pathlib.Path(sys.argv[1]).read_text(encoding='utf-8'))" "$SCRIPT_DIR/render_report.py"
 # Also test run_router_bench.sh --dry-run (never touches router)
 "$SCRIPT_DIR/run_router_bench.sh" --dry-run --modes all >/dev/null
@@ -61,7 +62,9 @@ cleanup() {
     fi
     rm -rf "$TMP_DIR"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 echo "==> [3/5] Starting bench_srv_host on 127.0.0.1:${PORT1} and 127.0.0.1:${PORT2}..."
 "$BUILD_DIR/bench_srv_host" \
@@ -199,7 +202,7 @@ raw_dir.mkdir()
     "mode": "ebpf_default", "ebpf_attached": True, "ebpf_attach_sec": 11.42,
     "workloads": {
         "1k_keepalive": {
-            "cli": {"req_per_sec": 26211.0, "mbps": 272.17, "errors": 0,
+            "cli": {"req_per_sec": 26211.0, "mbps": 272.17, "errors": 0, "concurrency": 32,
                     "latency_ms": {"avg": 4.8, "p50": 4.7, "p95": 5.5, "p99": 6.1},
                     "server_stats": {"enabled": True, "total": 50000, "rewritten_f": 50000, "leaked": 0, "ua_rewrite_pct": 100.0}},
             "cpu": cpu
@@ -215,6 +218,8 @@ subprocess.check_call(["python3", render_py, "render", "--raw-dir", str(raw_dir)
 assert json_out.exists() and md_out.exists()
 md_text = md_out.read_text(encoding="utf-8")
 assert "26,211.0" in md_text and "11.42 s" in md_text and "941.00 Mbps" in md_text
+assert "1 KiB Keep-Alive (32c)" in md_text and "(128c)" not in md_text
+assert "bypass_intranet=1" not in md_text and "启动至挂载观测耗时" in md_text
 print("    OK: render_report.py calc-cpu, parse-logs, and render verified")
 PY_REP
 

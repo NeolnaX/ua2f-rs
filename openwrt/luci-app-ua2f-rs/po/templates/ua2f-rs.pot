@@ -55,7 +55,7 @@ msgstr ""
 msgid "Enable eBPF TC Fast-Path"
 msgstr ""
 
-msgid "Rewrite single-packet HTTP GET/HEAD User-Agents directly in kernel TC hook (automatically falls back to NFQUEUE if unsupported)."
+msgid "Accelerate L3/L4 processing in kernel TC. HTTP User-Agent rewriting and SYN Timestamp parsing remain on the sequence-aware NFQUEUE path."
 msgstr ""
 
 msgid "LAN Interface"
@@ -94,7 +94,7 @@ msgstr ""
 msgid "Flowtable Offload Mode"
 msgstr ""
 
-msgid "Delay TCP offload until UA2F-RS classifies the connection as non-HTTP (mark 43) or rewritten HTTP close (mark 45), preventing premature SYN-ACK offload."
+msgid "Offload only confirmed non-HTTP connections (mark 43). HTTP connections stay on the CPU path so retransmitted User-Agents are also rewritten."
 msgstr ""
 
 msgid "Auto (Coordinate with fw4 / HW PPE -> SW fallback)"

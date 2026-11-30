@@ -116,11 +116,11 @@ def cmd_parse_logs(args):
 
 
 WORKLOAD_META = [
-    ("1k_keepalive", "1 KiB Keep-Alive (128c)"),
-    ("64k_keepalive", "64 KiB Keep-Alive (128c)"),
-    ("cps", "Short-Connection CPS (64c)"),
-    ("split", "Split-Segment UA (32c)"),
-    ("4m_close", "4 MiB Connection: close (16c)"),
+    ("1k_keepalive", "1 KiB Keep-Alive"),
+    ("64k_keepalive", "64 KiB Keep-Alive"),
+    ("cps", "Short-Connection CPS"),
+    ("split", "Split-Segment UA"),
+    ("4m_close", "4 MiB Connection: close"),
 ]
 
 MODE_LABELS = {
@@ -190,13 +190,14 @@ def cmd_render(args):
     md.append(f"- **拓扑说明:** `br-lan` (`{meta.get('router_ip', '192.168.23.1')}`) -> `prerouting` DNAT -> `198.51.101.2` (`ns_wan` 静态 Rust `bench_srv`)。")
     md.append(
         "  - **DNAT 与 `bypass_intranet` 关键说明：** `br-lan` ingress eBPF 看到的是 DNAT 前的目的地址 "
-        f"`{meta.get('router_ip', '192.168.23.1')}`（私网段）。Mode B/C 保持 `bypass_intranet=1` 压测默认 UA 快速路径；"
-        "Mode D/E 显式设置 `bypass_intranet=0`，使 eBPF 在 `br-lan` ingress 真实执行全部 L3/L4 改写（TTL/IPID/TS/Win/QUIC）"
-        "与 `FLOW_DESYNC` LRU 插入/首包下放逻辑（SSH 22 端口与本地出接口仍受豁免保护）。\n"
+        f"`{meta.get('router_ip', '192.168.23.1')}`（私网段）。所有启用插件的模式显式设置 `bypass_intranet=0`，"
+        "避免 TC 因 DNAT 前的私网地址跳过测试流量；这并非出厂配置的原样测试。"
+        "HTTP UA 与 SYN Timestamp 统一由 NFQUEUE 处理，TC 保留 L3、初始窗口、QUIC 和空 ACK 处理。"
+        "此 namespace/veth 拓扑不代表物理 WAN/PPE 硬件卸载；TC 挂载耗时包含服务启动/轮询，不是单独的 verifier 耗时。\n"
     )
 
     md.append("## 一、 模式启动、加载耗时、内存、iperf3 与内核/用户态统计汇总\n")
-    md.append("| 模式 | eBPF TCX 挂载 | Verifier 加载耗时 | 峰值内存 (RSS/HWM) | `iperf3 -P 4` | `conntrack OFFLOAD` | eBPF `seen / ua_rewritten / fallback` | NFQ `ua_rewritten / desync_reord / inj` |")
+    md.append("| 模式 | eBPF TCX 挂载 | 启动至挂载观测耗时 | 峰值内存 (RSS/HWM) | `iperf3 -P 4` | `conntrack OFFLOAD` | eBPF `seen / ua_rewritten / fallback` | NFQ `ua_rewritten / desync_reord / inj` |")
     md.append("| :--- | :---: | ---: | :---: | ---: | :---: | :---: | :---: |")
 
     for m in mode_order:
@@ -242,7 +243,12 @@ def cmd_render(args):
     md.append("> **CPU 口径说明：** `进程 CPU%` 为 `ua2f-core` 自身 ticks 折算（`100%` = 1 核，`400%` = 4 核）；`整机 CPU% (SoftIRQ%)` 为路由器 `/proc/stat` 4 核总利用率（`0–100%`），真实反映内核态 eBPF TCX 与协议栈软中断开销。\n")
 
     for wk_key, wk_title in WORKLOAD_META:
-        md.append(f"### {wk_title}\n")
+        concurrency = {
+            d.get("workloads", {}).get(wk_key, {}).get("cli", {}).get("concurrency")
+            for d in modes_data.values()
+        } - {None}
+        suffix = f" ({next(iter(concurrency))}c)" if len(concurrency) == 1 else ""
+        md.append(f"### {wk_title}{suffix}\n")
         md.append("| 模式 | Req/s | Mbps | Avg / P50 / P95 / P99 (ms) | Err | 进程 CPU% | 整机 CPU% (SoftIRQ%) | RSS / HWM | UA 改写率 |")
         md.append("| :--- | ---: | ---: | :---: | ---: | ---: | :---: | :---: | :---: |")
         for m in mode_order:

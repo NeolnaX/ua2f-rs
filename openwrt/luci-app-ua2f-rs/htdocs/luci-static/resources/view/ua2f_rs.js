@@ -124,7 +124,7 @@ return view.extend({
 			form.Flag,
 			'ebpf_enabled',
 			_('Enable eBPF TC Fast-Path'),
-			_('Rewrite single-packet HTTP GET/HEAD User-Agents directly in kernel TC hook (automatically falls back to NFQUEUE if unsupported).')
+			_('Accelerate L3/L4 processing in kernel TC. HTTP User-Agent rewriting and SYN Timestamp parsing remain on the sequence-aware NFQUEUE path.')
 		);
 		o.default = '1';
 
@@ -179,7 +179,7 @@ return view.extend({
 			form.ListValue,
 			'flow_offload',
 			_('Flowtable Offload Mode'),
-			_('Delay TCP offload until UA2F-RS classifies the connection as non-HTTP (mark 43) or rewritten HTTP close (mark 45), preventing premature SYN-ACK offload.')
+			_('Offload only confirmed non-HTTP connections (mark 43). HTTP connections stay on the CPU path so retransmitted User-Agents are also rewritten.')
 		);
 		o.value('auto', _('Auto (Coordinate with fw4 / HW PPE -> SW fallback)'));
 		o.value('hardware', _('Hardware Offload (PPE / NPU with SW fallback)'));

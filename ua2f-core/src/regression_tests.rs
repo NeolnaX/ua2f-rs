@@ -1405,14 +1405,10 @@ fn ipv4_tfo_syn_with_http_payload_is_parsed_and_ua_rewritten() {
 }
 
 #[test]
-fn ebpf_ipv4_syn_bypass_mark_requires_a_proven_empty_payload() {
-    // Source-level contract: the eBPF IPv4 SYN fast path may only set
-    // EBPF_SKB_MARK_BYPASS_EMPTY when the IPv4 total length proves there is no
-    // payload. TFO SYNs (and GSO/TSO packets with ip_tot_len == 0) must fall
-    // through to NFQUEUE for user-space UA handling.
+fn ebpf_syn_initializes_stream_and_http_has_a_single_sequence_aware_owner() {
+    // SYNs must reach the sequence-aware owner, including empty SYNs and TFO.
     const EBPF_SRC: &str = include_str!("../../ua2f-ebpf/src/main.rs");
     const SYN_BLOCK_START: &str = "if (tcp_flags & 0x12) == 0x02 && !intranet && dport != 22 {";
-    const EMPTY_GUARD: &str = "if ip_tot_len > 0 && ip_tot_len <= ihl + tcp_doff {";
     const NEXT_BLOCK: &str = "// Empty TCP segment (pure ACK / window update";
 
     let syn_start = EBPF_SRC
@@ -1425,22 +1421,52 @@ fn ebpf_ipv4_syn_bypass_mark_requires_a_proven_empty_payload() {
     let syn_block = &syn_tail[..syn_end];
 
     assert!(
-        syn_block.contains(EMPTY_GUARD),
-        "SYN bypass mark must be guarded by the proven-empty total-length check"
-    );
-    assert!(
         !syn_block.contains("if ip_tot_len <= ihl + tcp_doff {"),
         "SYN fast path must not bypass NFQUEUE on an unproven zero total length"
     );
     assert_eq!(
         syn_block.matches("EBPF_SKB_MARK_BYPASS_EMPTY").count(),
-        1,
-        "SYN fast path must have exactly one bypass mark assignment"
+        0,
+        "SYN must initialize NFQUEUE stream sequence state, even without payload"
     );
     assert!(
         EBPF_SRC.contains("TFO SYN with payload"),
         "the guard must document that a payload-bearing TFO SYN stays on NFQUEUE"
     );
+    assert!(!EBPF_SRC.contains("fn find_tcp_ts_option"));
+    assert!(!EBPF_SRC.contains("fn find_ua"));
+}
+
+#[test]
+fn syn_timestamp_after_long_nop_prefix_is_cleared_with_valid_checksum() {
+    // The old TC walker stopped after 12 NOPs. Exercise every aligned legal
+    // location, including TS as the last ten bytes of a full 60-byte header.
+    for nop_len in [14usize, 18, 22, 26, 30] {
+        let mut options = vec![1; nop_len];
+        options.extend_from_slice(&[8, 10, 0, 0, 0, 1, 0, 0, 0, 2]);
+        let tcp = tcp_segment(40000, 443, 100, 0, 0x02, 64240, &options, &[]);
+        let cfg = PacketConfig { tcp_ts_clear: 1, ..Default::default() };
+        for ipv6 in [false, true] {
+            let (mut pkt, off) = if ipv6 {
+                let mut pkt = ipv6_packet(CLIENT_V6, SERVER_V6, 6, &tcp);
+                set_tcp6_checksum(&mut pkt, 40, CLIENT_V6, SERVER_V6);
+                (pkt, 40)
+            } else {
+                let mut pkt = ipv4_packet(SRC_V4, DST_V4, 6, 0x4000, 1, &tcp);
+                set_tcp4_checksum(&mut pkt, 20, SRC_V4, DST_V4);
+                (pkt, 20)
+            };
+            let ip = parse_ip_packet(&pkt).unwrap();
+            assert!(apply_l3_l4_mutations(&mut pkt, ip, &cfg).tcp_ts_cleared);
+            assert!(pkt[off + 20..off + 20 + options.len()].iter().all(|b| *b == 1));
+            let expected = if ipv6 {
+                compute_tcp_checksum_ipv6(&CLIENT_V6, &SERVER_V6, &pkt[off..])
+            } else {
+                compute_tcp_checksum_ipv4(SRC_V4, DST_V4, &pkt[off..])
+            };
+            assert_eq!(u16::from_be_bytes([pkt[off + 16], pkt[off + 17]]), expected);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

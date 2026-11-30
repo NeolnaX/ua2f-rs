@@ -46,7 +46,8 @@ pub enum FlowVerdict {
     /// HTTP stream that must remain on CPU path -> mark 44 (`HttpKeepAlive`).
     HttpKeepAlive,
     /// HTTP request finished (`\r\n\r\n` + any request body) with `Connection: close` (or HTTP/1.0)
-    /// -> mark 45 (`HttpCloseOffload`) so return traffic enters flowtable offload.
+    /// Retained legacy verdict name: the caller keeps mark 44 and rewrite history
+    /// until conntrack destruction; completion does not prove TCP delivery.
     HttpCloseOffload,
 }
 
@@ -96,6 +97,8 @@ enum State {
     BodyFixed,
     /// Skipping chunked request body: reading hex chunk size line.
     ChunkSize,
+    /// Ignore extensions (including quoted strings) through the size-line CRLF.
+    ChunkExtension,
     /// Expecting `\n` after `\r` on chunk size line.
     ChunkSizeLf,
     /// Skipping `chunk_rem` bytes of chunk data.
@@ -162,6 +165,7 @@ pub struct HttpStreamDfa {
     pub desync_bytes: u32,
 }
 
+#[cfg(test)]
 pub fn scan_stateless(payload: &[u8], spans: &mut SmallVec<[UaSpan; 8]>) {
     let mut dfa = HttpStreamDfa::new();
     let _ = dfa.feed(payload, spans);
@@ -631,12 +635,24 @@ impl HttpStreamDfa {
                         self.state = State::ChunkSizeLf;
                     } else if b == b'\n' {
                         self.enter_chunk_body();
+                    } else if b == b';' {
+                        self.state = State::ChunkExtension;
                     } else if let Some(d) = hex_val(b) {
                         self.chunk_size_has_digit = true;
                         self.chunk_size_acc = self
                             .chunk_size_acc
                             .saturating_mul(16)
                             .saturating_add(d as u64);
+                    }
+                }
+
+                State::ChunkExtension => {
+                    let b = data[i];
+                    i += 1;
+                    if b == b'\r' {
+                        self.state = State::ChunkSizeLf;
+                    } else if b == b'\n' {
+                        self.enter_chunk_body();
                     }
                 }
 
@@ -779,6 +795,34 @@ mod tests {
                 s.repl_offset,
             );
         }
+    }
+
+    #[test]
+    fn chunk_extensions_and_trailers_preserve_following_request_at_every_split() {
+        let request = b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n1;foo=bar;quoted=\"abcdef\"\r\nx\r\n0;end=face\r\nX-Trailer: done\r\n\r\nGET /next HTTP/1.1\r\nUser-Agent: SecretUA/1.0\r\n\r\n";
+        for split in 0..=request.len() {
+            let mut dfa = HttpStreamDfa::new();
+            let mut result = Vec::new();
+            for part in [&request[..split], &request[split..]] {
+                let mut spans = SmallVec::<[UaSpan; 8]>::new();
+                dfa.feed(part, &mut spans);
+                let mut output = part.to_vec();
+                apply_spans(&mut output, &spans, b"");
+                result.extend_from_slice(&output);
+            }
+            assert!(result.windows(26).any(|w| w == b"User-Agent: FFFFFFFFFFFF\r\n"), "split={split}");
+        }
+    }
+
+    #[test]
+    fn pipelined_and_http10_keepalive_requests_are_all_rewritten() {
+        let mut dfa = HttpStreamDfa::new();
+        let mut request = b"GET /one HTTP/1.0\r\nConnection: keep-alive\r\nUser-Agent: Secret\r\n\r\nPOST /two HTTP/1.1\r\nContent-Length: 0\r\nUser-Agent: AnotherSecret\r\n\r\n".to_vec();
+        let mut spans = SmallVec::<[UaSpan; 8]>::new();
+        assert_eq!(dfa.feed(&request, &mut spans), FlowVerdict::HttpKeepAlive);
+        assert_eq!(spans.len(), 2);
+        apply_spans(&mut request, &spans, b"");
+        assert!(!request.windows(6).any(|w| w == b"Secret"));
     }
 
     #[test]

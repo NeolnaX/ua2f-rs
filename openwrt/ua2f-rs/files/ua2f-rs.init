@@ -307,7 +307,7 @@ patch_fw4_flowtable() {
 	fw4_handles="$(nft -a list chain inet fw4 forward 2>/dev/null | awk '/flow (add|offload) @ft/ && !/ua2f-rs-ft/ {print $NF}')"
 
 	# Insert Connmark-gated offload rules at the top of inet fw4 forward before deleting any $fw4_handles
-	nft insert rule inet fw4 forward meta l4proto tcp ct state established ct mark '{ 43, 45 }' flow add @ft counter comment '"!ua2f-rs-ft: offload inspected non-HTTP and close flows"' 2>/dev/null || insert_ok=0
+	nft insert rule inet fw4 forward meta l4proto tcp ct state established ct mark 43 flow add @ft counter comment '"!ua2f-rs-ft: offload inspected non-HTTP flows"' 2>/dev/null || insert_ok=0
 	if [ "$insert_ok" -eq 1 ] && [ "$bypass_443" = "1" ]; then
 		nft insert rule inet fw4 forward tcp dport 443 ct state established flow add @ft counter comment '"!ua2f-rs-ft: offload HTTPS"' 2>/dev/null || insert_ok=0
 	fi
@@ -360,12 +360,17 @@ disable_fw4_offload() {
 	for fw4_handle in $fw4_handles; do
 		if nft delete rule inet fw4 forward handle "$fw4_handle" 2>/dev/null; then
 			changed=1
+		else
+			touch "$FW4_PATCHED_FLAG"
+			log_msg err "cannot disable fw4 offload (handle ${fw4_handle}); refusing unsafe firewall setup"
+			return 1
 		fi
 	done
 
 	if [ "$changed" -eq 1 ] || [ -f "$FW4_PATCHED_FLAG" ]; then
 		touch "$FW4_PATCHED_FLAG"
 	fi
+	return 0
 }
 
 cleanup_firewall() {
@@ -394,6 +399,10 @@ write_runtime_nft() {
 	local desync_inject_skip_443="${10:-0}"
 
 	{
+		# Add is idempotent. Replace the dispatch table in the same transaction,
+		# never leave a reload window where an HTTP continuation can skip NFQUEUE.
+		echo "add table inet ua2f_rs"
+		echo "delete table inet ua2f_rs"
 		echo "table inet ua2f_rs {"
 		if [ "$use_own_ft" -eq 1 ]; then
 			echo "  flowtable ft {"
@@ -411,7 +420,7 @@ write_runtime_nft() {
 				echo "    meta l4proto udp ct state established flow add @ft counter"
 			fi
 			[ "$bypass_443" = "1" ] && echo "    tcp dport 443 ct state established flow add @ft counter"
-			echo "    meta l4proto tcp ct state established ct mark { 43, 45 } flow add @ft counter"
+			echo "    meta l4proto tcp ct state established ct mark 43 flow add @ft counter"
 			echo "  }"
 			echo ""
 		fi
@@ -424,7 +433,7 @@ write_runtime_nft() {
 		echo ""
 		echo "    # Sync ct mark for packets rewritten in-kernel by ua2f-ebpf TC fast-path"
 		echo "    meta l4proto tcp ct direction original meta mark 0x2002c ct mark set 44 meta mark set 0 counter return"
-		echo "    meta l4proto tcp ct direction original meta mark 0x2002d ct mark set 45 meta mark set 0 counter return"
+		echo "    meta l4proto tcp ct direction original meta mark 0x2002d ct mark set 44 meta mark set 0 counter return"
 		echo "    meta l4proto tcp ct direction original meta mark 0x2002e meta mark set 0 counter return"
 		echo ""
 		if [ "$desync_inject" = "1" ]; then
@@ -438,7 +447,7 @@ write_runtime_nft() {
 		fi
 		echo "    # Bypass local/TUN proxy/private/offloaded/exempt TCP traffic"
 		echo "    oifname { \"lo\", \"${lan_iface}\", \"singtun*\", \"tun*\", \"utun*\", \"Meta\" } return"
-		echo "    meta l4proto tcp ct direction original ct mark { 43, 45 } return"
+		echo "    meta l4proto tcp ct direction original ct mark 43 return"
 		echo "    tcp dport 22 return"
 		[ "$bypass_443" = "1" ] && echo "    tcp dport 443 return"
 		if [ "$bypass_intranet" = "1" ]; then
@@ -483,30 +492,29 @@ setup_firewall() {
 		fi
 	fi
 
-	nft delete table inet ua2f_rs 2>/dev/null || true
-
 	local use_own_ft=0
 	local want_hw_flag=0
 
 	case "$flow_offload" in
 		auto|hardware)
 			if ! patch_fw4_flowtable "$bypass_443" "$block_quic"; then
+				disable_fw4_offload || return 1
 				use_own_ft=1
 				want_hw_flag=1
 			fi
 			;;
 		software)
-			disable_fw4_offload
+			disable_fw4_offload || return 1
 			use_own_ft=1
 			want_hw_flag=0
 			;;
 		none|0|off)
-			disable_fw4_offload
+			disable_fw4_offload || return 1
 			use_own_ft=0
 			;;
 		*)
 			log_msg warn "unknown flow_offload mode '${flow_offload}'; treating as none"
-			disable_fw4_offload
+			disable_fw4_offload || return 1
 			use_own_ft=0
 			;;
 	esac
@@ -663,7 +671,10 @@ apply_uci_firewall() {
 	fi
 
 	if [ "$bypass_443" = "1" ]; then
-		if [ "$desync_reorder" -eq 1 ] && desync_ports_includes_443 "$desync_ports"; then
+		# Timestamp option parsing is owned by NFQUEUE, including HTTPS SYNs.
+		if [ "$tcp_ts_clear" -eq 1 ]; then
+			bypass_443=0
+		elif [ "$desync_reorder" -eq 1 ] && desync_ports_includes_443 "$desync_ports"; then
 			bypass_443=0
 		elif [ "$ebpf_active" -eq 0 ] && [ "$has_l3_l4" -eq 1 ]; then
 			bypass_443=0

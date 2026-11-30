@@ -305,6 +305,17 @@ procd_close_instance() { printf 'closed\n' >> "$PROCD_CMD_FILE"; }
 procd_add_reload_trigger() { :; }
 modprobe() { :; }
 
+# Reapplying rules must be atomic, and a failed transaction must retain dispatch.
+setup_sandbox "atomic_reload"
+start_service
+SAVED_RULESET="$(cat "$SANDBOX/loaded_ua2f_rs.nft")"
+assert_contains "$SAVED_RULESET" 'add table inet ua2f_rs' "idempotent table creation in transaction"
+assert_contains "$SAVED_RULESET" 'delete table inet ua2f_rs' "replacement deletion inside transaction"
+assert_not_contains "$(cat "$NFT_LOG")" 'nft delete table inet ua2f_rs' "no standalone delete on setup"
+MOCK_NFT_ALL_FAIL=1
+if reload_fw; then fail "atomic reload failure accepted"; fi
+assert_eq "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "$SAVED_RULESET" "failed reload retains old NFQUEUE table"
+
 # --- Test 2: discover_flow_devices with DSA bridge + PPPoE lower device + filtering ---
 setup_sandbox "discover"
 mkdir -p "$UA2F_SYSFS_NET/br-lan/brif/lan1" \
@@ -402,8 +413,8 @@ mkdir -p "$UA2F_SYSFS_NET/eth0"
 MOCK_WAN_ROUTE="default via 192.0.2.1 dev eth1"
 MOCK_NFT_INSERT_FAIL=1
 setup_firewall "10010" "10013" "1" "1" "hardware" "" "eth0"
-[ ! -e "$UA2F_FW4_PATCHED_FLAG" ] || fail "failed fw4 patch must not leave FW4_PATCHED_FLAG"
-assert_contains "$(cat "$FW4_CHAIN")" "flow offload @ft" "failed fw4 patch preserved/reloaded fw4 default offload"
+[ -e "$UA2F_FW4_PATCHED_FLAG" ] || fail "fallback must remember disabled fw4 rules for cleanup"
+assert_not_contains "$(cat "$FW4_CHAIN")" "flow offload @ft" "failed fw4 patch must disable ungated offload before fallback"
 assert_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "flags offload;" "fell back to ua2f_rs hardware flowtable"
 
 # --- Test 6: setup_firewall nft -f three-tier fallback preserves postrouting_mangle (#1) ---
@@ -518,6 +529,16 @@ UCI_bypass_443=1
 start_service
 assert_not_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "tcp dport 443 return" "non-eBPF L3/L4 suppresses bypass_443"
 assert_not_contains "$(cat "$FW4_CHAIN")" "offload HTTPS" "non-eBPF L3/L4 suppresses fw4 443 offload"
+
+# Timestamp walking is now owned by NFQUEUE even when TC is attached.
+setup_sandbox "bypass443_active_ebpf_timestamp"
+printf '\177ELF' > "$UA2F_EBPF_OBJ"
+MOCK_TC_FILTER_OUTPUT='filter protocol all pref 49152 bpf chain 0 handle 0x1 ua2f_tc_fastpath:[42] direct-action id 42 tag 00 jited'
+UCI_tcp_ts_clear=1
+UCI_bypass_443=1
+start_service
+assert_not_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "tcp dport 443 return" "TC attached still queues HTTPS SYN timestamp parsing"
+assert_not_contains "$(cat "$FW4_CHAIN")" "offload HTTPS" "timestamp parsing prevents uninspected HTTPS offload"
 
 # 10d: ebpf_enabled=1 without eBPF ELF binary + tcp_win=65535 suppresses bypass_443
 setup_sandbox "bypass443_missing_ebpf_obj"
@@ -700,11 +721,13 @@ assert_eq "$(grep -c 'nft delete rule inet fw4 forward handle' "$NFT_LOG")" "3" 
 # --- Test 12: fw4 offload deletion failure rolls back instead of silently succeeding ---
 setup_sandbox "fw4_delete_fail"
 MOCK_NFT_DELETE_FAIL=1
-setup_firewall "10010" "10013" "1" "1" "auto" "" "br-lan"
-[ ! -e "$UA2F_FW4_PATCHED_FLAG" ] || fail "failed fw4 deletion must not leave FW4_PATCHED_FLAG"
+if setup_firewall "10010" "10013" "1" "1" "auto" "" "br-lan"; then
+	fail "fw4 deletion failure must abort unsafe fallback"
+fi
+[ -e "$UA2F_FW4_PATCHED_FLAG" ] || fail "failed disable must retain cleanup flag"
 assert_not_contains "$(cat "$FW4_CHAIN")" "ua2f-rs-ft" "fw4 deletion failure rolled back inserted ua2f-rs rules"
 assert_contains "$(cat "$FW4_CHAIN")" "flow offload @ft" "fw4 deletion failure restored fw4 default offload"
-assert_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "flags offload;" "fw4 deletion failure safely fell back to ua2f_rs hardware flowtable"
+[ ! -e "$SANDBOX/loaded_ua2f_rs.nft" ] || fail "must not install fallback with ungated fw4 rule"
 assert_contains "$(cat "$LOG_FILE")" "failed to delete fw4 default flow offload rule" "logged fw4 offload deletion failure"
 
 # Multiple unconditional fw4 offload handles must also roll back safely when deletion fails
@@ -713,13 +736,23 @@ printf 'meta l4proto udp flow offload @ft # handle 11\n' >> "$FW4_CHAIN"
 printf 'tcp dport 443 flow offload @ft # handle 12\n' >> "$FW4_CHAIN"
 echo "13" > "$FW4_NEXT_HANDLE_FILE"
 MOCK_NFT_DELETE_FAIL=1
-setup_firewall "10010" "10013" "1" "1" "auto" "" "br-lan"
-[ ! -e "$UA2F_FW4_PATCHED_FLAG" ] || fail "multi-handle deletion failure must not leave FW4_PATCHED_FLAG"
+if setup_firewall "10010" "10013" "1" "1" "auto" "" "br-lan"; then
+	fail "multi-handle deletion failure must abort unsafe fallback"
+fi
+[ -e "$UA2F_FW4_PATCHED_FLAG" ] || fail "failed disable must retain cleanup flag"
 assert_not_contains "$(cat "$FW4_CHAIN")" "ua2f-rs-ft" "multi-handle deletion failure rolled back inserted ua2f-rs rules"
 assert_contains "$(cat "$FW4_CHAIN")" "flow offload @ft" "multi-handle deletion failure restored fw4 default offload"
-assert_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "flags offload;" "multi-handle deletion failure fell back to ua2f_rs hardware flowtable"
+[ ! -e "$SANDBOX/loaded_ua2f_rs.nft" ] || fail "must not install unsafe multi-handle fallback"
 assert_contains "$(cat "$LOG_FILE")" "failed to delete fw4 default flow offload rule" "logged multi-handle fw4 offload deletion failure"
 assert_contains "$(cat "$NFT_LOG")" "nft delete rule inet fw4 forward handle 10" "attempted deleting the first fw4 offload handle before rollback"
+
+for mode in none software; do
+	setup_sandbox "disable_fail_$mode"
+	MOCK_NFT_DELETE_FAIL=1
+	if setup_firewall 10010 10013 1 1 "$mode" '' br-lan; then
+		fail "$mode must reject failed fw4 disable"
+	fi
+done
 
 # --- Test 13: block_quic excludes UDP/443 from both fw4 and own flowtable offload ---
 setup_sandbox "block_quic_fw4_offload"

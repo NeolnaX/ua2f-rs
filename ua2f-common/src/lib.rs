@@ -5,8 +5,8 @@
 /// - `0`  (`Unclassified`): newly established TCP flow, withheld from flowtable offload.
 /// - `43` (`NotHttp`): confirmed non-HTTP traffic, eligible for immediate flowtable offload.
 /// - `44` (`HttpKeepAlive`): HTTP/1.1 persistent connection, MUST stay on CPU path.
-/// - `45` (`HttpCloseOffload`): HTTP connection with `Connection: close` (or HTTP/1.0)
-///   whose User-Agent has already been rewritten past `\r\n\r\n`, eligible for return offload.
+/// - `45` (`HttpCloseOffload`): legacy state; no longer eligible for offload.
+///   Unacknowledged close requests must retain upstream retransmission rewriting.
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConnMark {
@@ -108,7 +108,9 @@ impl FlowKey {
     #[inline]
     pub const fn ipv4(ip: [u8; 4], port: u16) -> Self {
         Self {
-            dst_ip: [ip[0], ip[1], ip[2], ip[3], 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            dst_ip: [
+                ip[0], ip[1], ip[2], ip[3], 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            ],
             dst_port: port,
             is_ipv6: 0,
             _pad: 0,

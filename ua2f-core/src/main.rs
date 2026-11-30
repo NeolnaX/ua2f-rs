@@ -8,6 +8,7 @@ mod netlink;
 mod packet;
 #[cfg(test)]
 mod regression_tests;
+mod tcp_stream;
 
 use std::env;
 #[cfg(feature = "ebpf")]
@@ -26,17 +27,15 @@ use ua2f_common::{
     ConnMark, PacketConfig, DEFAULT_QUEUE_COUNT, DEFAULT_QUEUE_START, DESYNC_MAX_PORTS,
 };
 
-use crate::cache::{NonHttpL1Cache, SessionTable};
+use crate::cache::SessionTable;
 use crate::checksum::update_tcp_checksum_incremental;
-use crate::http_dfa::{
-    fill_ua_replacement, looks_like_http_start, scan_stateless, FlowVerdict, UaSpan,
-};
+use crate::http_dfa::{fill_ua_replacement, looks_like_http_start, FlowVerdict, UaSpan};
 use crate::l3_desync::{
     apply_l3_l4_mutations, build_desync_inject_packet, build_desync_reorder_second_half,
     choose_desync_split_point, is_intranet_dst, truncate_desync_reorder_first_half, RawInjector,
 };
 use crate::netlink::{ConntrackDestroyListener, NfqSocket};
-use crate::packet::{parse_ip_packet, parse_tcp_from_ip, udp_dst_port, TCP_FIN, TCP_RST};
+use crate::packet::{parse_ip_packet, parse_tcp_from_ip, udp_dst_port, TCP_RST};
 
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 
@@ -282,7 +281,6 @@ fn run_worker(
     sessions: Arc<SessionTable>,
     stats: Arc<RuntimeStats>,
 ) {
-    let mut l1_cache = NonHttpL1Cache::new();
     let mut spans: SmallVec<[UaSpan; 8]> = SmallVec::new();
     let mut old_tmp = [0u8; 512];
     let mut new_tmp = [0u8; 512];
@@ -391,18 +389,23 @@ fn run_worker(
                 return (false, None, if l3_res.modified { Some(orig_len) } else { None });
             };
 
-            // L0 Fast Path: empty TCP payload (SYN / ACK / FIN / RST) -> accept immediately.
+            let conn_id = view.ct_id.unwrap_or(info.flow_hash);
+            let is_syn = info.tcp_flags & 0x12 == 0x02;
+            if is_syn {
+                sessions.with_session(conn_id, Instant::now(), |stream| stream.observe_syn(info.seq));
+            }
+            // Keep FIN history until conntrack destruction: data may still retransmit.
             if info.payload_len == 0 {
                 stats.empty_payload_fastpath.fetch_add(1, Ordering::Relaxed);
-                if (info.tcp_flags & (TCP_FIN | TCP_RST)) != 0 {
-                    sessions.remove(view.ct_id.unwrap_or(info.flow_hash));
+                if (info.tcp_flags & TCP_RST) != 0 {
+                    sessions.remove(conn_id);
                 }
                 return (false, None, if l3_res.modified { Some(orig_len) } else { None });
             }
 
-            // Already classified as NotHttp or CloseOffload -> accept.
+            // Only proven non-HTTP streams may bypass rewriting.
             let cur_mark = ConnMark::from_u32(view.ct_mark);
-            if cur_mark == ConnMark::NotHttp || cur_mark == ConnMark::HttpCloseOffload {
+            if cur_mark == ConnMark::NotHttp {
                 return (false, None, if l3_res.modified { Some(orig_len) } else { None });
             }
 
@@ -419,35 +422,18 @@ fn run_worker(
                 && info.payload_len > 1
                 && (info.tcp_flags & 0x07) == 0;
 
-            // L1 Fast Path: thread-local non-HTTP destination cache for unclassified flows.
-            if cur_mark == ConnMark::Unclassified && !desync_reorder_candidate {
-                if l1_cache.contains_fresh(&info.dst_key, now) {
-                    if !looks_like_http_start(payload_slice) {
-                        stats.l1_non_http_hits.fetch_add(1, Ordering::Relaxed);
-                        stats.marked_not_http.fetch_add(1, Ordering::Relaxed);
-                        return (
-                            false,
-                            Some(ConnMark::NOT_HTTP),
-                            if l3_res.modified { Some(orig_len) } else { None },
-                        );
-                    } else {
-                        l1_cache.remove(&info.dst_key);
-                    }
-                }
-            }
-
             // L2 Streaming HTTP DFA (supports cross-TCP-segment UA & Keep-Alive).
-            let conn_id = view.ct_id.unwrap_or(info.flow_hash);
             let mut can_reorder = false;
 
             let verdict = sessions.with_session(conn_id, now, |dfa| {
-                if let Some(expected_seq) = dfa.next_seq {
-                    let diff = info.seq.wrapping_sub(expected_seq) as i32;
-                    if diff < 0 && (diff.unsigned_abs() as usize) >= info.payload_len {
-                        spans.clear();
-                        scan_stateless(payload_slice, &mut spans);
-                        return FlowVerdict::HttpKeepAlive;
-                    }
+                // Missing state after expiry/restart cannot safely classify a continuation.
+                if dfa.next_seq.is_none() && cur_mark != ConnMark::Unclassified {
+                    return None;
+                }
+                if dfa.next_seq.is_none() && !looks_like_http_start(payload_slice) {
+                    // Midstream attach cannot distinguish a UA continuation from
+                    // non-HTTP. Without SYN sequence state, fail closed.
+                    return None;
                 }
                 if desync_reorder_candidate {
                     // Only decide here; packet budget/state is committed after the raw
@@ -458,9 +444,20 @@ fn run_worker(
                             cfg.pkt_cfg.desync_reorder_packets,
                         );
                 }
-                dfa.next_seq = Some(info.seq.wrapping_add(info.payload_len as u32));
-                dfa.feed(payload_slice, &mut spans)
+                let expected = dfa.next_seq;
+                let result = dfa.feed_segment(
+                    info.seq.wrapping_add(is_syn as u32),
+                    payload_slice,
+                    &mut spans,
+                );
+                if result.is_none() && cfg.verbose {
+                    eprintln!("[ua2f-core q={queue_num}] stream drop: ct={conn_id} seq={} len={} expected={expected:?}", info.seq, info.payload_len);
+                }
+                result
             });
+            let Some(verdict) = verdict else {
+                return (true, None, None);
+            };
 
             let mut modified_len = if l3_res.modified { Some(orig_len) } else { None };
             if !spans.is_empty() {
@@ -556,7 +553,6 @@ fn run_worker(
                 resolve_verdict_after_reorder(verdict, did_reorder, desync_budget_remaining);
             let desired_mark = match verdict {
                 FlowVerdict::NotHttp => {
-                    l1_cache.insert(info.dst_key, now);
                     sessions.remove(conn_id);
                     if cur_mark != ConnMark::NotHttp {
                         stats.marked_not_http.fetch_add(1, Ordering::Relaxed);
@@ -574,10 +570,11 @@ fn run_worker(
                     }
                 }
                 FlowVerdict::HttpCloseOffload => {
-                    sessions.remove(conn_id);
-                    if cur_mark != ConnMark::HttpCloseOffload {
-                        stats.marked_close_offload.fetch_add(1, Ordering::Relaxed);
-                        Some(ConnMark::HTTP_CLOSE_OFFLOAD)
+                    // A sent request is not necessarily acknowledged. Retain its
+                    // rewrite history and never offload its upstream retransmits.
+                    if cur_mark != ConnMark::HttpKeepAlive {
+                        stats.marked_keepalive.fetch_add(1, Ordering::Relaxed);
+                        Some(ConnMark::HTTP_KEEPALIVE)
                     } else {
                         None
                     }

@@ -3,8 +3,8 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-ua2f-rs
-PKG_VERSION:=0.1.0
-PKG_RELEASE:=1
+PKG_VERSION:=0.1.1
+PKG_RELEASE:=3
 
 LUCI_TITLE:=LuCI support for UA2F-RS
 LUCI_DEPENDS:=+luci-base +ua2f-rs

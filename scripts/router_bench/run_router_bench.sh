@@ -3,6 +3,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RENDER_PY="$SCRIPT_DIR/render_report.py"
+source "$SCRIPT_DIR/lifecycle.sh"
 
 ROUTER="root@192.168.23.1"
 ROUTER_IP=""
@@ -132,18 +133,21 @@ rcp_to() {
 ROUTER_TOUCHED=0
 UCI_BACKUP_READY=0
 CLEANUP_DONE=0
-ORIG_BACKUP_FILE="/tmp/ua2f.bench.orig.uci.bak"
-LEGACY_BACKUP_FILE="/tmp/ua2f.uci.bak"
+ORIG_BACKUP_FILE=""
 
 log() {
     printf '[%s] %s\n' "$(date +%H:%M:%S)" "$*"
 }
 
+# Both the host toolbox and OpenWrt BusyBox may reject fractional sleep.
+pause() { python3 -c 'import sys, time; time.sleep(float(sys.argv[1]))' "$1"; }
+monotonic_ms() { python3 -c 'import time; print(time.monotonic_ns() // 1000000)'; }
+
 wait_router_tcx_attached() {
     local exclude_pids="$1"
     local max_sec="${2:-25}"
     local t0_ms now_ms elapsed_ms
-    t0_ms="$(date +%s%3N)"
+    t0_ms="$(monotonic_ms)"
 
     local deadline=$(( $(date +%s) + max_sec ))
     while [ "$(date +%s)" -le "$deadline" ]; do
@@ -168,12 +172,12 @@ wait_router_tcx_attached() {
             done
             exit 1
         "; then
-            now_ms="$(date +%s%3N)"
+            now_ms="$(monotonic_ms)"
             elapsed_ms=$(( now_ms - t0_ms ))
             awk "BEGIN {printf \"%.3f\", $elapsed_ms / 1000.0}"
             return 0
         fi
-        sleep 0.25
+        pause 0.25
     done
     return 1
 }
@@ -202,7 +206,7 @@ wait_router_nfq_ready() {
         "; then
             return 0
         fi
-        sleep 0.25
+        pause 0.25
     done
     return 1
 }
@@ -225,18 +229,15 @@ ensure_bench_forward_rules() {
         for h in \$(nft -a list chain inet fw4 forward 2>/dev/null | awk '/ua2f-bench-allow/ {print \$NF}'); do
             nft delete rule inet fw4 forward handle \"\$h\" 2>/dev/null || true
         done
-        rej_h=\$(nft -a list chain inet fw4 forward 2>/dev/null | awk '/handle_reject|reject|drop/ {print \$NF; exit}')
-        if [ -n \"\$rej_h\" ]; then
-            nft insert rule inet fw4 forward position \"\$rej_h\" iifname \"${LAN_IFACE}\" oifname \"veth-wan\" accept comment '\"ua2f-bench-allow\"' 2>/dev/null || true
-            nft insert rule inet fw4 forward position \"\$rej_h\" iifname \"veth-wan\" oifname \"${LAN_IFACE}\" ct state established,related accept comment '\"ua2f-bench-allow\"' 2>/dev/null || true
-        else
-            nft add rule inet fw4 forward iifname \"${LAN_IFACE}\" oifname \"veth-wan\" accept comment '\"ua2f-bench-allow\"' 2>/dev/null || true
-            nft add rule inet fw4 forward iifname \"veth-wan\" oifname \"${LAN_IFACE}\" ct state established,related accept comment '\"ua2f-bench-allow\"' 2>/dev/null || true
-        fi
+        # A zone jump can reject the test veth before the final handle_reject.
+        # Put these narrowly scoped test-only accepts ahead of zone dispatch.
+        nft insert rule inet fw4 forward iifname \"${LAN_IFACE}\" oifname \"veth-wan\" accept comment '\"ua2f-bench-allow\"' &&
+        nft insert rule inet fw4 forward iifname \"veth-wan\" oifname \"${LAN_IFACE}\" ct state established,related accept comment '\"ua2f-bench-allow\"'
     "
 }
 
 cleanup() {
+    local exit_status=$?
     if [ "$CLEANUP_DONE" -eq 1 ]; then
         return
     fi
@@ -267,13 +268,9 @@ cleanup() {
         if [ "$UCI_BACKUP_READY" -eq 1 ]; then
             local old_pids
             old_pids="$(get_router_ua2f_pids)"
-            rsh "
-                if [ -f '${ORIG_BACKUP_FILE}' ]; then
-                    cp '${ORIG_BACKUP_FILE}' /etc/config/ua2f_rs
-                fi
-                fw4 reload >/dev/null 2>&1 || true
-                /etc/init.d/ua2f-rs restart >/dev/null 2>&1 || true
-            " || true
+            if ! restore_router_config; then
+                exit 1
+            fi
 
             local orig_en orig_ebpf
             orig_en="$(rsh "uci -q get ua2f_rs.main.enabled || echo 0" 2>/dev/null || echo 0)"
@@ -295,8 +292,9 @@ cleanup() {
     if [ "$USE_MUX" -eq 1 ] && [ -S "$SSH_CTL" ]; then
         ssh -O exit -o "ControlPath=$SSH_CTL" "$ROUTER" 2>/dev/null || true
     fi
+    return "$exit_status"
 }
-trap cleanup EXIT INT TERM
+install_cleanup_traps
 
 log "==> Checking router SSH connectivity and backing up /etc/config/ua2f_rs..."
 ROUTER_UNAME="$(rsh "uname -a")"
@@ -307,17 +305,7 @@ HAS_HOST_IPERF="$(command -v iperf3 >/dev/null 2>&1 && echo 1 || echo 0)"
 
 log "    Router: $ROUTER_UNAME (${ROUTER_CPUS} CPUs, ${ROUTER_MEM_KB} kB RAM)"
 
-# Protect original UCI config without ever clobbering an existing original backup
-rsh "
-    if [ ! -f '${ORIG_BACKUP_FILE}' ]; then
-        cp /etc/config/ua2f_rs '${ORIG_BACKUP_FILE}'
-    fi
-    if [ ! -f '${LEGACY_BACKUP_FILE}' ]; then
-        cp '${ORIG_BACKUP_FILE}' '${LEGACY_BACKUP_FILE}'
-    fi
-"
-UCI_BACKUP_READY=1
-ROUTER_TOUCHED=1
+backup_router_config
 
 log "==> Uploading static aarch64 bench_srv to router:/tmp/ua_bench_srv..."
 rcp_to "$BENCH_SRV_ARM" "/tmp/ua_bench_srv"
@@ -366,7 +354,7 @@ NFT_EOF
         echo \$! > /tmp/ua_bench_iperf3.pid
     fi
 "
-sleep 0.5
+pause 0.5
 ensure_bench_forward_rules
 
 # Quick smoke check of ns_wan reachability via /echo
@@ -422,7 +410,7 @@ uci set ua2f_rs.main.handle_fw='1'
 uci set ua2f_rs.main.flow_offload='auto'
 uci set ua2f_rs.main.flow_devices=''
 uci set ua2f_rs.main.bypass_443='1'
-uci set ua2f_rs.main.bypass_intranet='1'
+uci set ua2f_rs.main.bypass_intranet='0'
 uci set ua2f_rs.main.verbose='0'
 uci set ua2f_rs.main.ttl='0'
 uci set ua2f_rs.main.ipid_zero='0'
@@ -490,7 +478,7 @@ uci set ua2f_rs.main.desync_ports='80,18080'
 
     rsh "
         /etc/init.d/ua2f-rs stop >/dev/null 2>&1 || true
-        sleep 0.5
+        sleep 1
         ${uci_cmds}
         uci commit ua2f_rs
     "
@@ -505,7 +493,7 @@ uci set ua2f_rs.main.desync_ports='80,18080'
     if [ "$mode" = "direct" ]; then
         rsh "fw4 reload >/dev/null 2>&1 || true"
         ensure_bench_forward_rules
-        sleep 0.5
+        pause 0.5
         return 0
     fi
 
@@ -531,14 +519,14 @@ uci set ua2f_rs.main.desync_ports='80,18080'
         rsh "
             i=0
             while [ -f /var/run/ua2f-rs.reconcile.pid ] && [ \"\$i\" -lt 20 ]; do
-                sleep 0.25
+                sleep 1
                 i=\$((i + 1))
             done
         " || true
     fi
 
     ensure_bench_forward_rules
-    sleep 0.5
+    pause 0.5
 }
 
 sample_router_snapshot() {
@@ -578,7 +566,7 @@ run_workload() {
 
     local snap_before snap_after t0_ms t1_ms wall_sec
     snap_before="$(sample_router_snapshot "$want_proc")"
-    t0_ms="$(date +%s%3N)"
+    t0_ms="$(monotonic_ms)"
 
     local cli_out
     cli_out="$("$BENCH_CLI" \
@@ -591,9 +579,10 @@ run_workload() {
         --requests "$reqs" \
         --json)"
 
-    t1_ms="$(date +%s%3N)"
+    t1_ms="$(monotonic_ms)"
     snap_after="$(sample_router_snapshot "$want_proc")"
-    wall_sec="$(awk "BEGIN {printf \"%.6f\", ($t1_ms - $t0_ms) / 1000.0}")"
+    # Monotonic time avoids wall-clock changes and epoch-sized awk precision loss.
+    wall_sec="$(python3 -c 'import sys; print((int(sys.argv[2])-int(sys.argv[1]))/1000)' "$t0_ms" "$t1_ms")"
 
     local b_stat a_stat b_proc a_proc rss_kb hwm_kb
     b_stat="$(printf '%s\n' "$snap_before" | head -n1)"
@@ -705,11 +694,11 @@ stop_and_capture_logs() {
                     [ \"\$(cat \"\$c\" 2>/dev/null)\" = 'ua2f-core' ] && alive=1 && break
                 done
                 [ \"\$alive\" -eq 0 ] && break
-                sleep 0.25
+                sleep 1
                 i=\$((i + 1))
             done
         " || true
-        sleep 0.3
+        pause 0.3
     fi
 
     rsh "logread 2>/dev/null | awk '/${marker}/{flag=1; next} flag'" > "$log_out" 2>/dev/null || true
