@@ -117,3 +117,60 @@ msgstr ""
 
 msgid "Auto-detect"
 msgstr ""
+
+msgid "L3/L4 & DPI Desync"
+msgstr ""
+
+msgid "Fixed IP TTL"
+msgstr ""
+
+msgid "Set 1-255 to normalize IPv4 TTL / IPv6 Hop Limit (0 = disabled). Disables flowtable offload when active."
+msgstr ""
+
+msgid "Zero IPv4 Identification"
+msgstr ""
+
+msgid "Set IPv4 ID field to 0. Disables flowtable offload when active."
+msgstr ""
+
+msgid "Clear TCP SYN Timestamp"
+msgstr ""
+
+msgid "Strip TCP Timestamp option on SYN packets (compatible with hardware offload)."
+msgstr ""
+
+msgid "TCP SYN Initial Window"
+msgstr ""
+
+msgid "Set 1-65535 (e.g. 65535) to normalize SYN initial window (0 = disabled)."
+msgstr ""
+
+msgid "Block QUIC (UDP/443)"
+msgstr ""
+
+msgid "Drop outbound UDP port 443 to force HTTP/TCP fallback."
+msgstr ""
+
+msgid "Enable Desync Reorder"
+msgstr ""
+
+msgid "Split initial TCP payload and send second half first to evade stateful DPI."
+msgstr ""
+
+msgid "Enable Desync Inject"
+msgstr ""
+
+msgid "Inject low-TTL fake PSH+ACK packet on SYN-ACK to confuse DPI."
+msgstr ""
+
+msgid "Desync Inject TTL"
+msgstr ""
+
+msgid "Set 1-8 for the fake packet TTL (0 = auto)."
+msgstr ""
+
+msgid "Desync Target Ports"
+msgstr ""
+
+msgid "Comma-separated ports (e.g. 80,443). Leave empty for all ports."
+msgstr ""

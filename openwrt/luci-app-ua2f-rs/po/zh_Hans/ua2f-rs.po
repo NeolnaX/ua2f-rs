@@ -1,7 +1,7 @@
 msgid ""
 msgstr ""
 "Project-Id-Version: luci-app-ua2f-rs\n"
-"PO-Revision-Date: 2026-11-28 15:30+0800\n"
+"PO-Revision-Date: 2026-11-30 15:12+0800\n"
 "Last-Translator: NeolnaX\n"
 "Language-Team: Chinese (Simplified)\n"
 "Language: zh_Hans\n"
@@ -125,3 +125,60 @@ msgstr "可选填逗号或空格分隔的物理网口名（如 lan1, lan2, wan�
 
 msgid "Auto-detect"
 msgstr "自动探测"
+
+msgid "L3/L4 & DPI Desync"
+msgstr "L3/L4 与 DPI Desync"
+
+msgid "Fixed IP TTL"
+msgstr "固定 IP TTL"
+
+msgid "Set 1-255 to normalize IPv4 TTL / IPv6 Hop Limit (0 = disabled). Disables flowtable offload when active."
+msgstr "设置 1-255 以统一 IPv4 TTL / IPv6 Hop Limit（0 = 禁用）。启用后将关闭流表加速。"
+
+msgid "Zero IPv4 Identification"
+msgstr "IPv4 标识清零"
+
+msgid "Set IPv4 ID field to 0. Disables flowtable offload when active."
+msgstr "将 IPv4 ID 字段设为 0。启用后将关闭流表加速。"
+
+msgid "Clear TCP SYN Timestamp"
+msgstr "清除 TCP SYN 时间戳"
+
+msgid "Strip TCP Timestamp option on SYN packets (compatible with hardware offload)."
+msgstr "移除 SYN 包中的 TCP 时间戳选项（兼容硬件加速卸载）。"
+
+msgid "TCP SYN Initial Window"
+msgstr "TCP SYN 初始窗口"
+
+msgid "Set 1-65535 (e.g. 65535) to normalize SYN initial window (0 = disabled)."
+msgstr "设置 1-65535（如 65535）以统一 SYN 初始窗口（0 = 禁用）。"
+
+msgid "Block QUIC (UDP/443)"
+msgstr "拦截 QUIC（UDP/443）"
+
+msgid "Drop outbound UDP port 443 to force HTTP/TCP fallback."
+msgstr "丢弃出站 UDP 443 端口流量，强制回退到 HTTP/TCP。"
+
+msgid "Enable Desync Reorder"
+msgstr "启用 Desync 乱序"
+
+msgid "Split initial TCP payload and send second half first to evade stateful DPI."
+msgstr "拆分 TCP 初始载荷并优先发送后半段，以规避有状态 DPI。"
+
+msgid "Enable Desync Inject"
+msgstr "启用 Desync 注入"
+
+msgid "Inject low-TTL fake PSH+ACK packet on SYN-ACK to confuse DPI."
+msgstr "在 SYN-ACK 时注入低 TTL 的伪造 PSH+ACK 包以干扰 DPI。"
+
+msgid "Desync Inject TTL"
+msgstr "Desync 注入 TTL"
+
+msgid "Set 1-8 for the fake packet TTL (0 = auto)."
+msgstr "设置伪造包的 TTL 为 1-8（0 = 自动）。"
+
+msgid "Desync Target Ports"
+msgstr "Desync 目标端口"
+
+msgid "Comma-separated ports (e.g. 80,443). Leave empty for all ports."
+msgstr "逗号分隔的端口（如 80,443），留空表示所有端口。"

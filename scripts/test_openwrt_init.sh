@@ -22,6 +22,8 @@ fi
 # The LuCI form range and the init-script validation must agree, otherwise the
 # UI can accept a value that procd/ua2f-core then rejects (or hide a valid one).
 JS_VIEW="$ROOT/openwrt/luci-app-ua2f-rs/htdocs/luci-static/resources/view/ua2f_rs.js"
+POT_FILE="$ROOT/openwrt/luci-app-ua2f-rs/po/templates/ua2f-rs.pot"
+PO_FILE="$ROOT/openwrt/luci-app-ua2f-rs/po/zh_Hans/ua2f-rs.po"
 JS_TTL_LINE="$(awk "/'desync_inject_ttl'/ { print NR; exit }" "$JS_VIEW")"
 [ -n "$JS_TTL_LINE" ] || {
 	echo "FAIL: desync_inject_ttl option not found in $JS_VIEW" >&2
@@ -1047,5 +1049,101 @@ assert_contains "$(cat "$LOG_FILE")" "restoring bypass_443" "logged hot-restart 
 rm -rf "$UA2F_PROC_DIR/10242" "$UA2F_PROC_DIR/11972"
 ebpf_tc_attached "br-lan" "10242" || fail "legacy tc attachment must count after the excluded old PID exits"
 unset UA2F_RECONCILE_TRIES
+
+# --- Test 19: LuCI i18n completeness (JS -> POT -> zh_Hans PO) ---
+# Every _('...') string in the LuCI view must have a matching msgid in the POT
+# template and a non-empty simplified Chinese msgstr. Implemented with portable
+# awk only so it runs unchanged under GNU awk and BusyBox awk.
+awk -v potf="$POT_FILE" -v pof="$PO_FILE" -v jsf="$JS_VIEW" '
+BEGIN {
+	SQ = sprintf("%c", 39)
+	OPEN = "_(" SQ
+}
+function unesc(s,   out,i,c,n) {
+	out = ""
+	n = length(s)
+	for (i = 1; i <= n; i++) {
+		c = substr(s, i, 1)
+		if (c == "\\") {
+			i++
+			c = substr(s, i, 1)
+			if (c == "n") c = "\n"
+			else if (c == "t") c = "\t"
+		}
+		out = out c
+	}
+	return out
+}
+function flush_entry() {
+	if (curid != "") {
+		if (kind == "pot")
+			pot[curid] = 1
+		else if (kind == "po" && curstr != "")
+			postr[curid] = curstr
+	}
+	curid = ""; curstr = ""; mode = ""
+}
+function scan_js(line,   rest,pos,i,ch,out,esc) {
+	rest = line
+	while ((pos = index(rest, OPEN)) > 0) {
+		rest = substr(rest, pos + length(OPEN))
+		out = ""; esc = 0
+		for (i = 1; i <= length(rest); i++) {
+			ch = substr(rest, i, 1)
+			if (esc) {
+				if (ch == "n") out = out "\n"
+				else if (ch == "t") out = out "\t"
+				else out = out ch
+				esc = 0
+				continue
+			}
+			if (ch == "\\") { esc = 1; continue }
+			if (ch == SQ) break
+			out = out ch
+		}
+		if (i > length(rest))
+			return
+		rest = substr(rest, i + 1)
+		total++
+		if (!(out in pot)) {
+			printf "FAIL: LuCI msgid missing from POT: %s\n", out
+			bad = 1
+		} else if (!(out in postr)) {
+			printf "FAIL: LuCI msgid missing non-empty zh_Hans msgstr: %s\n", out
+			bad = 1
+		}
+	}
+}
+{
+	if (FNR == 1) {
+		flush_entry()
+		if (FILENAME == potf) kind = "pot"
+		else if (FILENAME == pof) kind = "po"
+		else kind = "js"
+	}
+	if (kind == "pot" || kind == "po") {
+		if ($0 ~ /^msgid "/) {
+			flush_entry()
+			curid = unesc(substr($0, 8, length($0) - 8))
+			mode = "id"
+		} else if ($0 ~ /^msgstr "/) {
+			curstr = unesc(substr($0, 9, length($0) - 9))
+			mode = "str"
+		} else if ($0 ~ /^"/) {
+			cont = unesc(substr($0, 2, length($0) - 2))
+			if (mode == "id") curid = curid cont
+			else if (mode == "str") curstr = curstr cont
+		}
+		next
+	}
+	scan_js($0)
+}
+END {
+	flush_entry()
+	if (bad)
+		exit 1
+	printf "[test_openwrt_init] LuCI i18n: %d source strings all translated\n", total
+}
+' "$POT_FILE" "$PO_FILE" "$JS_VIEW" || fail "LuCI i18n completeness check failed"
 
 echo "[test_openwrt_init] all init & hotplug assertions passed"
