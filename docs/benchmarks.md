@@ -159,3 +159,30 @@ ip link del veth-wan 2>/dev/null || true
 | **进程 CPU 占用** | **`0.1% ~ 0.3%`**（eBPF 内核态） | `30.9% ~ 85.9%` | `64.7% ~ 224.3%` |
 | **`fw4` 硬件流表兼容** | ✅ **按 `ct mark` 门控放行**，不漏改且保留硬件加速 | ❌ 需手动关流卸载，否则 `0/50000` 漏改 | ❌ 需手动关流卸载，否则 `0/50000` 漏改 |
 | **核心定位** | 高性能、极低开销 UA 改写 + 硬件流表共存 | 轻量纯 UA 改写（含 REDIRECT/TPROXY） | 多功能 HTTP 改写代理（规则分流/Body/MitM/L3/Desync） |
+
+---
+
+## 六、 2026-11-30 真机复测：PR #1 全功能版与 Linux `6.18.60` eBPF Verifier / TCX 回归
+
+> **测试设备与环境：** 同款 Ruijie RG-X60（`ImmortalWRT SNAPSHOT r0-1763469`，`Linux OWRT 6.18.60 #0 SMP aarch64`），`ns_wan` 服务端升级为静态 Rust `aarch64` 压测服务端（`ua_bench_srv_aarch64`，零 Python 瓶颈，因此 `DIRECT 1 KiB` 天花板提升至 `43,851 req/s`）。
+
+### 1. Linux `6.18.60` BPF Verifier 回归与修复前后对比（128 并发 Keep-Alive）
+
+PR #1（`8b4442a`）合并 L3/L4 与 DPI Desync 逻辑后，原单函数全量内联的 `ua2f-ebpf`（`18,120 B`，`2,043` 指令）在 Linux `6.18.60` 上触及内核 verifier `1,000,000` 指令上限（`processed 1000001 insns`）被拒并回退纯 NFQUEUE；拆分 5 个 `#[inline(never)]` BPF-to-BPF 子程序、收敛循环游标与无早退 `port_matches_desync`、并修复奇数偏移 TCP Timestamp (`pad == 1`) 后，新 ELF（`18,344 B`，`sha256: e40738a9…0668`，最大调用链栈深 `336 B < 512 B`）通过 Linux `6.18.60` verifier 并以 **TCX BPF link**（`attach_type=46`）挂载生效：
+
+| 模式 / 版本 | `1 KiB` Req/s (Mbps) | `1 KiB` 进程 CPU | `64 KiB` Req/s (Mbps) | `64 KiB` 进程 CPU | VmRSS / HWM | UA 改写率 | 说明 |
+| :--- | :---: | ---: | :---: | ---: | :---: | :---: | :--- |
+| **`DIRECT` 基线**（静态 Rust 服务端） | `43,851.2` (`455.35`) | — | `1,790.6` (`942.76`) | — | — | — | 千兆线速天花板 |
+| **PR #1 修复前（Verifier 拒绝回退 NFQ-w4）** | `28,787.5` (`298.93`) | `57.57%` | `1,779.3` (`936.78`) | `53.29%` | `828 / 1,556 kB` | `100%` | `eBPF` 未加载，CPU 退化 `+53–57 pp` |
+| **纯 `NFQUEUE-w4` (`ebpf_enabled=0`)** | `28,715.3` (`298.18`) | `58.58%` | `1,754.8` (`923.91`) | `54.93%` | `812 kB` | `100%` | `iperf3 -P 4`: `941.0 Mbps` (`OFFLOAD=5`) |
+| **全功能反检测 + `desync_reorder`（NFQ-w4）** | `28,293.8` (`293.80`) | `57.15%` | `1,803.6` (`949.59`) | `50.23%` | `836 kB` | `100%` | `4 MiB close`: `739.3 Mbps`（`close_offload=0` 防重传漏 UA） |
+| **最新修复版 (`eBPF-TCX + NFQUEUE-w4`)** | **`26,211.0`** (`272.17`) | **`0.00% (<0.52%)`** | **`1,771.7`** (`932.79`) | **`0.089%`** | **`784 / 784 kB`** | **`100%`** | 内核 `eBPF TC stats`: **`ua_rewritten=82,001`**，用户态 `ua_rewritten=0` |
+
+### 2. PR #1 新特性与实机回归验证汇总（Linux `6.18.60`）
+
+| 验证项 | 结果 | 真机实证 |
+| :--- | :---: | :--- |
+| **TCX BPF link 挂载与 `ua2f-rs.init` 热重启对账** | ✅ PASS | 热重启 T=0 保持 fail-closed（无 `tcp dport 443 return`），约 12s 新 PID 挂载 TCX（`link_type: tcx, ifindex: 11, attach_type: 46`）后自动恢复并退出无残留 |
+| **L3/L4 改写 + `block_quic=1`** | ✅ PASS | eBPF 实测 `ttl=64`、`id=0`、`win=65535` + TS 清零；UDP/443 `10/10` 全部丢弃（`quic_blocked=10`） |
+| **奇数/偶数偏移 TCP Timestamp (`pad=1` & `pad=0`)** | ✅ PASS | `ts_off=27` (`pad=1`) 与 `ts_off=26` (`pad=0`) 实抓 TS 10B 全 `0x01`，相邻选项无损且 RFC 793 TCP 校验和重算 `0x0000` |
+| **DPI Desync (`desync_reorder` + `desync_inject`)** | ✅ PASS | Keep-Alive `10/10` 成功且 100% UA 改写，`FLOW_DESYNC` 首包下放 NFQUEUE，实抓 `TTL=3` 注入包；`desync_inject_ttl=9` 被 init 拒绝 |
