@@ -49,13 +49,13 @@ jobs:
         with:
           workspaces: |
             .
-            ua2f-ebpf
+            uarf-ebpf
           shared-key: test-and-ebpf-${{ env.EBPF_TOOLCHAIN }}
 
       - name: Run workspace unit tests
         run: |
           cargo test --workspace
-          cargo test -p ua2f-core --no-default-features
+          cargo test -p uarf-core --no-default-features
 
       - name: Test OpenWrt init and release packaging scripts
         run: |
@@ -75,16 +75,16 @@ jobs:
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           "$HOME/.local/bin/bpf-linker" --version
 
-      - name: Compile ua2f-ebpf bytecode
+      - name: Compile uarf-ebpf bytecode
         run: |
           cargo run -p xtask -- build-ebpf --release
-          file ua2f-ebpf/target/bpfel-unknown-none/release/ua2f-ebpf
+          file uarf-ebpf/target/bpfel-unknown-none/release/uarf-ebpf
 
-      - name: Upload ua2f-ebpf artifact
+      - name: Upload uarf-ebpf artifact
         uses: actions/upload-artifact@v7
         with:
-          name: ua2f-ebpf
-          path: ua2f-ebpf/target/bpfel-unknown-none/release/ua2f-ebpf
+          name: uarf-ebpf
+          path: uarf-ebpf/target/bpfel-unknown-none/release/uarf-ebpf
           if-no-files-found: error
           retention-days: 7
 
@@ -116,7 +116,7 @@ jobs:
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             VER="${GITHUB_REF_NAME#v}"
           else
-            BASE_VER="$(awk -F'"' '/^version[[:space:]]*=/ { print $2; exit }' ua2f-core/Cargo.toml)"
+            BASE_VER="$(awk -F'"' '/^version[[:space:]]*=/ { print $2; exit }' uarf-core/Cargo.toml)"
             VER="${BASE_VER}-git.${GITHUB_SHA::7}"
           fi
           echo "version=${VER}" >> "$GITHUB_OUTPUT"
@@ -182,19 +182,19 @@ jobs:
         with:
           shared-key: cross-${{ matrix.target }}
 
-      - name: Download ua2f-ebpf artifact
+      - name: Download uarf-ebpf artifact
         if: matrix.ebpf
         uses: actions/download-artifact@v8
         with:
-          name: ua2f-ebpf
+          name: uarf-ebpf
           path: ebpf-out
 
-      - name: Build ua2f-core (${{ matrix.target }})
+      - name: Build uarf-core (${{ matrix.target }})
         run: cargo run -p xtask -- build-core --release --target "${{ matrix.target }}"
 
       - name: Verify static ELF binary
         run: |
-          BIN="target/${{ matrix.target }}/release/ua2f-core"
+          BIN="target/${{ matrix.target }}/release/uarf-core"
           file "$BIN"
           if readelf -l "$BIN" | grep -q 'INTERP'; then
             echo "Error: $BIN contains PT_INTERP (expected static musl binary)" >&2
@@ -205,14 +205,14 @@ jobs:
         run: |
           EBPF_ARGS=()
           if [ "${{ matrix.ebpf }}" = "true" ]; then
-            EBPF_ARGS=(--ebpf ebpf-out/ua2f-ebpf)
+            EBPF_ARGS=(--ebpf ebpf-out/uarf-ebpf)
           else
             EBPF_ARGS=(--no-ebpf)
           fi
           bash scripts/package_release.sh \
             --target "${{ matrix.target }}" \
             --version "${{ steps.meta.outputs.version }}" \
-            --bin "target/${{ matrix.target }}/release/ua2f-core" \
+            --bin "target/${{ matrix.target }}/release/uarf-core" \
             "${EBPF_ARGS[@]}" \
             --out-dir dist
           bash scripts/verify_package_release.sh \
@@ -253,7 +253,7 @@ jobs:
       - name: Upload consolidated Actions artifact
         uses: actions/upload-artifact@v7
         with:
-          name: ua2f-rs-packages
+          name: uarf-packages
           path: release-assets/*
           if-no-files-found: error
           retention-days: 30

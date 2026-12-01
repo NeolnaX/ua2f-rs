@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Automated 3-netns E2E verification suite for ua2f-rs (TC-01 through TC-05 + RSS check)."""
+"""Automated 3-netns E2E verification suite for uarf (TC-01 through TC-05 + RSS check)."""
 import os
 import re
 import socket
@@ -24,7 +24,7 @@ def get_nft_ruleset():
 def tc01_single_http():
     print("=== TC-01: Standard single-packet HTTP + checksum check ===")
     ua = "Mozilla/5.0 TestAgent/1.0"
-    pcap = "/tmp/ua2f_tc01.pcap"
+    pcap = "/tmp/uarf_tc01.pcap"
     if os.path.exists(pcap):
         os.remove(pcap)
 
@@ -177,7 +177,7 @@ def tc05_connection_close_offload():
     p = subprocess.Popen(
         [
             "ip", "netns", "exec", "ns_client",
-            "curl", "-sS", "-D", "/tmp/ua2f_tc05_hdr.txt",
+            "curl", "-sS", "-D", "/tmp/uarf_tc05_hdr.txt",
             "-H", "Connection: close",
             "-A", ua,
             "-o", "/dev/null",
@@ -201,7 +201,7 @@ def tc05_connection_close_offload():
     out, err = p.communicate(timeout=30)
     assert p.returncode == 0, f"TC-05 curl failed: {out} {err}"
 
-    with open("/tmp/ua2f_tc05_hdr.txt", "r", encoding="utf-8") as f:
+    with open("/tmp/uarf_tc05_hdr.txt", "r", encoding="utf-8") as f:
         hdrs = f.read()
     exp_hdr = "X-Received-UA: " + ("F" * len(ua))
     assert exp_hdr.lower() in hdrs.lower(), f"TC-05 failed: UA not rewritten in headers:\n{hdrs}"
@@ -214,21 +214,21 @@ def check_rss(pid):
         for line in f:
             if line.startswith("VmRSS:"):
                 kb = int(line.split()[1])
-                print(f"=== Memory Baseline: ua2f-core VmRSS = {kb} kB ({kb / 1024:.2f} MiB) ===")
+                print(f"=== Memory Baseline: uarf-core VmRSS = {kb} kB ({kb / 1024:.2f} MiB) ===")
                 assert kb <= 3072, f"VmRSS {kb} kB exceeds 3 MiB budget!"
                 return kb
     return 0
 
 
 def main():
-    ua2f_pid = int(sys.argv[1]) if len(sys.argv) > 1 else None
+    uarf_pid = int(sys.argv[1]) if len(sys.argv) > 1 else None
     tc01_single_http()
     tc02_keepalive()
     tc03_split_tcp_segments()
     tc04_non_http_offload()
     tc05_connection_close_offload()
-    if ua2f_pid:
-        check_rss(ua2f_pid)
+    if uarf_pid:
+        check_rss(uarf_pid)
     print("\nALL E2E TESTS (TC-01 .. TC-05) PASSED!")
 
 

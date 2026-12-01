@@ -212,21 +212,21 @@ dependencies = [
 ]
 
 [[package]]
-name = "ua2f-common"
+name = "uarf-common"
 version = "0.1.0"
 dependencies = [
  "aya",
 ]
 
 [[package]]
-name = "ua2f-core"
+name = "uarf-core"
 version = "0.1.0"
 dependencies = [
  "aya",
  "libc",
  "memchr",
  "smallvec",
- "ua2f-common",
+ "uarf-common",
 ]
 
 [[package]]

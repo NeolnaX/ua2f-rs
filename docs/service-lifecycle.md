@@ -25,7 +25,7 @@ invocation; only a successfully loaded file is atomically published at the
 runtime path. Failed setup is also returned through rc.common's
 `service_started` hook, rather than being hidden by its procd wrapper.
 
-An explicit `/etc/init.d/ua2f-rs stop`, `enabled=0`, package removal, or
+An explicit `/etc/init.d/uarf stop`, `enabled=0`, package removal, or
 `handle_fw=0` intentionally removes managed dispatch and restores fw4 policy.
 It does **not** promise UA rewriting while intentionally stopped. With
 `handle_fw=0`, administrators own fail-closed rules and service ordering.

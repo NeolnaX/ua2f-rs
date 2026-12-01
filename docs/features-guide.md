@@ -1,8 +1,8 @@
-# UA2F-RS 插件详细功能说明书
+# UARF 插件详细功能说明书
 
-`ua2f-rs` 是一款面向 OpenWrt / ImmortalWrt 路由器（支持 `aarch64`、`x86_64`、`arm`、`mipsel`、`riscv64` 等架构）的下一代高性能 **HTTP User-Agent 改写、L3/L4 指纹归一化与 DPI 抗检测**插件。
+`uarf` 是一款面向 OpenWrt / ImmortalWrt 路由器（支持 `aarch64`、`x86_64`、`arm`、`mipsel`、`riscv64` 等架构）的下一代高性能 **HTTP User-Agent 改写、L3/L4 指纹归一化与 DPI 抗检测**插件。
 
-插件采用 **Rust 原生用户态核心（`ua2f-core`）+ 可选 Aya eBPF TC 内核快速路径（`ua2f-ebpf`）+ Connmark 门控 Netfilter Flowtable 硬件/软件卸载（`nftables`/`fw4`）+ LuCI Web 管理界面（`luci-app-ua2f-rs`）** 的协同架构，在保持极低内存占用（约 2–3 MiB RSS，无 C/Go 庞大运行时依赖）的同时，实现接近千兆线速的转发效率与严格的 **Fail-Closed（故障闭锁）防泄漏**保障。
+插件采用 **Rust 原生用户态核心（`uarf-core`）+ 可选 Aya eBPF TC 内核快速路径（`uarf-ebpf`）+ Connmark 门控 Netfilter Flowtable 硬件/软件卸载（`nftables`/`fw4`）+ LuCI Web 管理界面（`luci-app-uarf`）** 的协同架构，在保持极低内存占用（约 2–3 MiB RSS，无 C/Go 庞大运行时依赖）的同时，实现接近千兆线速的转发效率与严格的 **Fail-Closed（故障闭锁）防泄漏**保障。
 
 ---
 
@@ -29,15 +29,15 @@
 
 | 软件包 | 主要文件 | 职责 |
 |---|---|---|
-| **`ua2f-rs`** | `/usr/bin/ua2f-core` | 静态 musl 编译的 Rust 核心守护进程（NFQUEUE 工作线程池、流式 HTTP DFA、L3/L4 改写、DPI Desync、eBPF 加载器） |
-| | `/usr/lib/ua2f-rs/ua2f-ebpf` | 预编译的 Aya eBPF TC ELF 字节码（小端 64/32 位目标架构安装，支持内核态快速处理） |
-| | `/etc/init.d/ua2f-rs` | OpenWrt `procd` 服务脚本与托管 `nftables` / `fw4` 规则编排器 |
-| | `/etc/config/ua2f_rs` | UCI 持久化配置文件（共 24 个可调选项） |
-| | `/etc/hotplug.d/iface/95-ua2f-rs` | 接口热插拔脚本（PPPoE 重拨或接口 `ifup`/`ifupdate` 时无感刷新规则） |
-| **`luci-app-ua2f-rs`** | `/www/luci-static/resources/view/ua2f_rs.js` | LuCI 前端配置视图（三标签页 + 实时状态轮询） |
-| | `/usr/share/luci/menu.d/luci-app-ua2f-rs.json` | LuCI 菜单注册 |
-| | `/usr/share/rpcd/acl.d/luci-app-ua2f-rs.json` | RPCD / UBUS 访问控制权限声明 |
-| | `/usr/lib/lua/luci/i18n/ua2f-rs.zh-cn.lmo` | 完整简体中文翻译包 |
+| **`uarf`** | `/usr/bin/uarf-core` | 静态 musl 编译的 Rust 核心守护进程（NFQUEUE 工作线程池、流式 HTTP DFA、L3/L4 改写、DPI Desync、eBPF 加载器） |
+| | `/usr/lib/uarf/uarf-ebpf` | 预编译的 Aya eBPF TC ELF 字节码（小端 64/32 位目标架构安装，支持内核态快速处理） |
+| | `/etc/init.d/uarf` | OpenWrt `procd` 服务脚本与托管 `nftables` / `fw4` 规则编排器 |
+| | `/etc/config/uarf` | UCI 持久化配置文件（共 24 个可调选项） |
+| | `/etc/hotplug.d/iface/95-uarf` | 接口热插拔脚本（PPPoE 重拨或接口 `ifup`/`ifupdate` 时无感刷新规则） |
+| **`luci-app-uarf`** | `/www/luci-static/resources/view/uarf.js` | LuCI 前端配置视图（三标签页 + 实时状态轮询） |
+| | `/usr/share/luci/menu.d/luci-app-uarf.json` | LuCI 菜单注册 |
+| | `/usr/share/rpcd/acl.d/luci-app-uarf.json` | RPCD / UBUS 访问控制权限声明 |
+| | `/usr/lib/lua/luci/i18n/uarf.zh-cn.lmo` | 完整简体中文翻译包 |
 
 ### 1.2 数据面协同流水线
 
@@ -45,8 +45,8 @@
 flowchart TD
     LAN["LAN 客户端流量 (IPv4 / IPv6)"] --> TC["1. eBPF TC 快速路径 (可选, br-lan TCX Ingress)<br/>· 组播/广播与内网豁免<br/>· 可选 QUIC UDP/443 拦截<br/>· L3 TTL/IPID & SYN Window 改写"]
     TC --> FWD["2. inet fw4 forward (Connmark 门控流表卸载)<br/>· ct mark 43 (已确认非 HTTP TCP) -> flow add @ft<br/>· 纯 UA 模式 HTTPS/443 & UDP -> flow add @ft<br/>· HTTP 流量永不卸载, 始终走 CPU 路径"]
-    FWD --> MANGLE["3. inet ua2f_rs postrouting_mangle<br/>· 放行伪包(0x200cf) / 同步 eBPF 标记<br/>· 回复 SYN-ACK (desync_inject, 带 bypass)<br/>· 放行本地/TUN/SSH 22/私网/组播/广播<br/>· 可选丢弃 QUIC UDP/443<br/>· 受保护原方向 TCP (及 L3 下的 UDP) -> 无 bypass NFQUEUE"]
-    MANGLE --> CORE["4. ua2f-core 多核 NFQUEUE Worker (10010..10013)<br/>· 完整性校验 (65531B CAP_LEN/IP 长度, 超限 Fail-Closed)<br/>· L3/L4 改写 (TTL / IPID / TCP TS / SYN Window)<br/>· 流式 HTTP DFA 改写 User-Agent + 增量校验和<br/>· DPI Desync (乱序分片 / 低 TTL 伪包注入)<br/>· 写回 ct mark (43 非 HTTP / 44 HTTP)"]
+    FWD --> MANGLE["3. inet uarf postrouting_mangle<br/>· 放行伪包(0x200cf) / 同步 eBPF 标记<br/>· 回复 SYN-ACK (desync_inject, 带 bypass)<br/>· 放行本地/TUN/SSH 22/私网/组播/广播<br/>· 可选丢弃 QUIC UDP/443<br/>· 受保护原方向 TCP (及 L3 下的 UDP) -> 无 bypass NFQUEUE"]
+    MANGLE --> CORE["4. uarf-core 多核 NFQUEUE Worker (10010..10013)<br/>· 完整性校验 (65531B CAP_LEN/IP 长度, 超限 Fail-Closed)<br/>· L3/L4 改写 (TTL / IPID / TCP TS / SYN Window)<br/>· 流式 HTTP DFA 改写 User-Agent + 增量校验和<br/>· DPI Desync (乱序分片 / 低 TTL 伪包注入)<br/>· 写回 ct mark (43 非 HTTP / 44 HTTP)"]
     CORE --> WAN["WAN 出口转发"]
 ```
 
@@ -78,7 +78,7 @@ flowchart TD
 
 ### 2.2 序列号感知的流式 HTTP DFA
 
-相比只扫单个数据包的简单正则/子串方案，`ua2f-core` 在用户态维护基于 `conntrack ID` 索引的**流式 HTTP 状态机（DFA）**，支持所有复杂边界场景：
+相比只扫单个数据包的简单正则/子串方案，`uarf-core` 在用户态维护基于 `conntrack ID` 索引的**流式 HTTP 状态机（DFA）**，支持所有复杂边界场景：
 
 - **跨 TCP 分段拆分 Header**：即使客户端把 `User-Ag`、`ent: Secret`、`UA/1.0\r\n` 拆在三个独立 TCP 段中发送，状态机仍能精确跨段定位并原地改写。
 - **HTTP/1.1 Keep-Alive 与 Pipelining（流水线）**：单个 TCP 连接上的连续多请求、单包内打包发送的 `GET + POST` 流水线请求、以及跨包拼接的半包下一请求均可逐一识别并改写。
@@ -99,7 +99,7 @@ flowchart TD
 - **支持方向（`ebpf_dir`）**：
   - `ingress`（默认，推荐）：挂载在 LAN 桥接口（如 `br-lan`）入方向；执行 TTL 归一化时自动按 **`ttl + 1`** 写入，经路由器三层转发减 1 后在 WAN 出口恰好等于用户配置的 `ttl`。
   - `egress`：挂载在出方向（部分场景按需选用）。
-- **优雅降级**：若内核缺少 BPF 支持、对象文件缺失或 verifier 拒绝加载，`ua2f-core` 自动打印告警并无缝回退至纯 NFQUEUE 模式，不影响基本功能。
+- **优雅降级**：若内核缺少 BPF 支持、对象文件缺失或 verifier 拒绝加载，`uarf-core` 自动打印告警并无缝回退至纯 NFQUEUE 模式，不影响基本功能。
 - **实机验证**：已通过 Linux 6.18.60（MediaTek Filogic aarch64）与 Linux 6.6.110（OpenWrt 24.10.4 x86）内核 verifier 检验（精简分支结构，避免 1M 指令复杂度上限）。
 
 ### 3.2 多核并发 NFQUEUE 架构
@@ -114,13 +114,13 @@ flowchart TD
 
 ## 4. Connmark 门控 Flowtable 硬件/软件卸载
 
-在千兆/多千兆宽带路由器（如 MediaTek Filogic PPE/HNAT 设备）上，传统全局开启硬件卸载会导致 HTTP 流量绕过 NFQUEUE、UA 改写失效；而全局关闭硬件卸载又会让非 HTTP 大流量（游戏、下载、视频、HTTPS）打满路由器 CPU。`ua2f-rs` 通过 **Connmark 门控选择性卸载**解决这一矛盾：
+在千兆/多千兆宽带路由器（如 MediaTek Filogic PPE/HNAT 设备）上，传统全局开启硬件卸载会导致 HTTP 流量绕过 NFQUEUE、UA 改写失效；而全局关闭硬件卸载又会让非 HTTP 大流量（游戏、下载、视频、HTTPS）打满路由器 CPU。`uarf` 通过 **Connmark 门控选择性卸载**解决这一矛盾：
 
 ### 4.1 四种卸载模式（`flow_offload`）
 
 | 模式 | 行为说明 |
 |---|---|
-| **`auto`（默认，推荐）** | 优先检测并原地门控改造系统 `inet fw4` 自带的 `flowtable ft`：在删除 `fw4` 默认无条件卸载规则**之前**，先插入 3 条门控卸载规则（非 HTTP `ct mark 43`、纯 UA 模式下的 HTTPS/443、UDP）；若系统无 `fw4` 流表，则自动创建私有 `ua2f_rs` 流表并按“硬件 PPE → 软件流表 → 纯 NFQUEUE”逐级回退。 |
+| **`auto`（默认，推荐）** | 优先检测并原地门控改造系统 `inet fw4` 自带的 `flowtable ft`：在删除 `fw4` 默认无条件卸载规则**之前**，先插入 3 条门控卸载规则（非 HTTP `ct mark 43`、纯 UA 模式下的 HTTPS/443、UDP）；若系统无 `fw4` 流表，则自动创建私有 `uarf` 流表并按“硬件 PPE → 软件流表 → 纯 NFQUEUE”逐级回退。 |
 | **`hardware`** | 显式请求硬件流表卸载（`flags offload`）；若网卡/内核不支持硬件卸载，自动降级为软件流表或纯 NFQUEUE。 |
 | **`software`** | 禁用 `fw4` 原有卸载并创建纯软件 `flowtable ft`（不带 `flags offload`），适合无硬件 PPE 或存在硬件兼容问题的设备。 |
 | **`none`** | 彻底关闭所有流表卸载，仅保留 NFQUEUE（+ 可选 eBPF）。当开启 `ttl > 0` 或 `ipid_zero = 1` 时会自动强制切为此模式，因为硬件/软件流表会绕过逐包 L3 改写。 |
@@ -134,13 +134,13 @@ flowchart TD
 
 - 在 ImmortalWrt 等开启 `flow_offloading=1` 的系统上，`fw4` 会同时创建 `table bridge fw4`（`chain flow_offload`），从而在 `br-lan` 上激活 `nf_conntrack_bridge`。
 - 实测在 Linux 6.18.60 内核下，`nf_conntrack_bridge` 会导致从 `br-lan` 转发进入 `inet` NFQUEUE 的所有 IPv6 数据包被 `__nf_queue()` 静默丢弃。
-- `ua2f-rs.init` 的 `disable_bridge_fw4_offload()` 会在托管防火墙生效时自动移除 `bridge fw4 flow_offload` 中的 `flow add/offload` 规则以释放 `nf_conntrack_bridge`，同时**完整保留 L3 LAN↔WAN `inet fw4` 的 `@ft` 硬件卸载**；在显式停止服务时通过 `fw4 reload` 自动还原。
+- `uarf.init` 的 `disable_bridge_fw4_offload()` 会在托管防火墙生效时自动移除 `bridge fw4 flow_offload` 中的 `flow add/offload` 规则以释放 `nf_conntrack_bridge`，同时**完整保留 L3 LAN↔WAN `inet fw4` 的 `@ft` 硬件卸载**；在显式停止服务时通过 `fw4 reload` 自动还原。
 
 ---
 
 ## 5. L3 / L4 网络层与传输层指纹归一化
 
-针对校园网/运营商多设备共享检测系统常见的非 UA 维度检测手段，`ua2f-rs` 提供完整的 **IPv4 + IPv6** 协议栈指纹归一化能力（同时在用户态 NFQUEUE 与内核态 eBPF TC 实现，且两者共享一致的 `PacketConfig` ABI）：
+针对校园网/运营商多设备共享检测系统常见的非 UA 维度检测手段，`uarf` 提供完整的 **IPv4 + IPv6** 协议栈指纹归一化能力（同时在用户态 NFQUEUE 与内核态 eBPF TC 实现，且两者共享一致的 `PacketConfig` ABI）：
 
 ### 5.1 固定 IP TTL / IPv6 Hop Limit（`ttl`）
 
@@ -167,13 +167,13 @@ flowchart TD
 
 ### 5.5 QUIC（UDP/443）拦截（`block_quic`）
 
-- **作用**：现代浏览器（Chrome / Edge / Safari / 各类 App）常优先使用基于 UDP/443 的 HTTP/3（QUIC）。开启 `block_quic=1` 后，在 `nftables`（位于 UDP 入队之前、组播豁免之后）、`ua2f-core` 与 `ua2f-ebpf` 同步丢弃出方向 IPv4 & IPv6 的 UDP/443 报文，促使客户端平滑回退至 TCP/HTTPS，并避免在纯 UA 模式下把 UDP/443 误送进 Flowtable。
+- **作用**：现代浏览器（Chrome / Edge / Safari / 各类 App）常优先使用基于 UDP/443 的 HTTP/3（QUIC）。开启 `block_quic=1` 后，在 `nftables`（位于 UDP 入队之前、组播豁免之后）、`uarf-core` 与 `uarf-ebpf` 同步丢弃出方向 IPv4 & IPv6 的 UDP/443 报文，促使客户端平滑回退至 TCP/HTTPS，并避免在纯 UA 模式下把 UDP/443 误送进 Flowtable。
 
 ---
 
 ## 6. DPI 抗检测（Desync）引擎
 
-针对深度包检测（DPI）设备对首包明文特征（HTTP Host/UA、TLS SNI 等）的旁路识别，`ua2f-rs` 内置两类经典无代理 DPI 绕过技术，均同时支持 **IPv4 与 IPv6**：
+针对深度包检测（DPI）设备对首包明文特征（HTTP Host/UA、TLS SNI 等）的旁路识别，`uarf` 内置两类经典无代理 DPI 绕过技术，均同时支持 **IPv4 与 IPv6**：
 
 ### 6.1 首包乱序分片（`desync_reorder`）
 
@@ -188,7 +188,7 @@ flowchart TD
 
 ### 6.2 低 TTL 伪包注入（`desync_inject`）
 
-- **工作原理**：在 `postrouting_mangle` 监听返回 LAN 的回复方向 `SYN-ACK` 报文，通知 `ua2f-core` 通过 Raw Socket（携带 `SO_MARK = 0x200cf` 避免回环）向服务器方向注入一个**低 TTL 伪造 `PSH+ACK` 数据包**：
+- **工作原理**：在 `postrouting_mangle` 监听返回 LAN 的回复方向 `SYN-ACK` 报文，通知 `uarf-core` 通过 Raw Socket（携带 `SO_MARK = 0x200cf` 避免回环）向服务器方向注入一个**低 TTL 伪造 `PSH+ACK` 数据包**：
   - **受控 TTL / Hop Limit**（`desync_inject_ttl`，默认 `3`，范围 `0–8`）：确保伪包足够穿过路由器上游的旁路 DPI 设备，但在到达真实远端服务器前因 TTL 归零被中间路由器丢弃。
   - **故意错 TCP 校验和（`invalid_tcp_checksum`）**：IPv4 与 IPv6 统一构造必然不等于正确值且非零的错误 TCP 校验和，即使伪包意外到达目标主机也会被标准 TCP 协议栈直接静默丢弃，不会污染真实连接。
 - **回复路径防误伤保护**：
@@ -210,7 +210,7 @@ flowchart TD
 |---|---|---|
 | **本地与 TUN 代理接口** | `lo`、`${lan_iface}`、`singtun*`、`tun*`、`utun*`、`Meta` | **始终生效**；与 Clash / Mihomo / sing-box / WireGuard 等 TUN 代理和平共存，不重复拦截虚拟网卡流量 |
 | **SSH 管理端口** | `tcp dport 22 return` | **始终生效**；即便核心进程宕机、队列满载或配置异常，SSH 管理通道依然畅通，防止变砖锁死 |
-| **组播与受限广播控制面** | IPv4 `224.0.0.0/4`、`255.255.255.255`；IPv6 `ff00::/8` | **无条件生效**（即使 `bypass_intranet=0`、`block_quic=1`、`per_packet_l3=1`）；在 nftables 与 eBPF TC 两端均先于 QUIC 拦截和改写执行，确保 WAN DHCPv4/DHCPv6 广播/组播续约等控制流量不依赖 `ua2f-core` 存活 |
+| **组播与受限广播控制面** | IPv4 `224.0.0.0/4`、`255.255.255.255`；IPv6 `ff00::/8` | **无条件生效**（即使 `bypass_intranet=0`、`block_quic=1`、`per_packet_l3=1`）；在 nftables 与 eBPF TC 两端均先于 QUIC 拦截和改写执行，确保 WAN DHCPv4/DHCPv6 广播/组播续约等控制流量不依赖 `uarf-core` 存活 |
 | **私网/内网地址（`bypass_intranet`）** | IPv4：`10.0.0.0/8`、`100.64.0.0/10`、`127.0.0.0/8`、`169.254.0.0/16`、`172.16.0.0/12`、`192.168.0.0/16`<br/>IPv6：`::1/128`、`fc00::/7`、`fe80::/10` | 默认开启（`1`），保护局域网 NAS/管理页/运营商内网不被改写；需要改写内网目标时可设为 `0` |
 | **HTTPS 443 端口（`bypass_443`）** | `tcp dport 443 return` | 纯 UA 模式下默认旁路并允许流表卸载以获最高性能；**一旦启用任意 L3/L4 改写（`ttl`/`ipid_zero`/`tcp_ts_clear`/`tcp_win`）或对 443 启用 `desync_reorder`，立即自动抑制 `bypass_443`**，避免崩溃拉起时因 TCX 链接消失而泄漏 HTTPS 指纹 |
 
@@ -222,20 +222,20 @@ flowchart TD
 
 1. **受保护原方向队列零 `bypass`**：所有受保护的原方向 TCP（以及 `per_packet_l3=1` 下的原方向 UDP）NFQUEUE 规则均不加 `bypass`，且不设置 `NFQA_CFG_F_FAIL_OPEN`；当监听进程缺失或队列溢出时，内核直接丢包而非放行未改写的原始 UA。
 2. **原子规则生成与加载**：
-   - `setup_firewall()` 在子 shell 中使用每调用独立的 `mktemp` 临时文件生成规则，通过同事务 `add table` + `delete table` + `table { ... }` 重载规则表，零切换空窗；仅在 `nft -f` 成功后才 `mv -f` 原子发布至 `/var/run/ua2f-rs.nft`，彻底杜绝并发重载截断风险。
+   - `setup_firewall()` 在子 shell 中使用每调用独立的 `mktemp` 临时文件生成规则，通过同事务 `add table` + `delete table` + `table { ... }` 重载规则表，零切换空窗；仅在 `nft -f` 成功后才 `mv -f` 原子发布至 `/var/run/uarf.nft`，彻底杜绝并发重载截断风险。
 3. **安全重启与零重叠交接（`restart` / `reload`）**：
    - 先校验全部 UCI 参数（非法配置如 `ttl=999` 直接拒收，通过 `rc.common` 的 `service_started()` 钩子透传非零返回码，不中断正在运行的旧守护进程与现有防护）。
-   - 预装安全规则并保留 `inet ua2f_rs` 表不撤销，停止旧进程后经 `wait_old_core_exit()` 最多等待 3 秒确认旧 PID 退出，避免新旧进程争抢队列。
-   - 用户态 `ua2f-core` 绑定队列时内置 40×50ms 瞬态占用重试机制（兼容 Linux 内核对已占用队列返回 `EPERM` 的行为，并仅在 `/proc/net/netfilter/nfnetlink_queue` 佐证队列确有占用者时重试，真实权限错误立即失败）。
+   - 预装安全规则并保留 `inet uarf` 表不撤销，停止旧进程后经 `wait_old_core_exit()` 最多等待 3 秒确认旧 PID 退出，避免新旧进程争抢队列。
+   - 用户态 `uarf-core` 绑定队列时内置 40×50ms 瞬态占用重试机制（兼容 Linux 内核对已占用队列返回 `EPERM` 的行为，并仅在 `/proc/net/netfilter/nfnetlink_queue` 佐证队列确有占用者时重试，真实权限错误立即失败）。
 4. **崩溃自愈**：`procd_set_param respawn` 在进程异常退出（如 OOM/`SIGKILL`）时自动拉起；宕机窗口内受保护 HTTP/HTTPS 全程维持 Fail-Closed，拉起后自动重新绑定队列与 TCX。
-5. **接口热插拔无感刷新**：`/etc/hotplug.d/iface/95-ua2f-rs` 在 `ifup`/`ifupdate`（如 PPPoE 重拨）时仅触发 `reload_fw`，刷新出接口与流表设备，不重启 `ua2f-core`、不丢失活跃 HTTP 会话。
-6. **显式停用干净还原**：执行 `/etc/init.d/ua2f-rs stop`、设置 `enabled=0` 或 `handle_fw=0` 时，自动删除 `table inet ua2f_rs` 并通过 `fw4 reload` 恢复原始防火墙与流表规则。
+5. **接口热插拔无感刷新**：`/etc/hotplug.d/iface/95-uarf` 在 `ifup`/`ifupdate`（如 PPPoE 重拨）时仅触发 `reload_fw`，刷新出接口与流表设备，不重启 `uarf-core`、不丢失活跃 HTTP 会话。
+6. **显式停用干净还原**：执行 `/etc/init.d/uarf stop`、设置 `enabled=0` 或 `handle_fw=0` 时，自动删除 `table inet uarf` 并通过 `fw4 reload` 恢复原始防火墙与流表规则。
 
 ---
 
 ## 9. LuCI 管理界面与中文国际化
 
-安装 `luci-app-ua2f-rs` 后，可在 OpenWrt 后台 **服务 → UA2F-RS** 中完成全部可视化配置：
+安装 `luci-app-uarf` 后，可在 OpenWrt 后台 **服务 → UARF** 中完成全部可视化配置：
 
 - **实时状态栏**：通过 UBUS `service.list` 周期轮询，实时展示 `运行中（绿色）` / `未运行（红色）`。
 - **三大功能标签页**：
@@ -248,16 +248,16 @@ flowchart TD
 
 ## 10. 完整 UCI 与 CLI 参数参考
 
-### 10.1 UCI 参数一览（`/etc/config/ua2f_rs`，节 `main`）
+### 10.1 UCI 参数一览（`/etc/config/uarf`，节 `main`）
 
-| UCI 选项 | 默认值 | 取值范围 / 格式 | 对应 `ua2f-core` CLI | 说明 |
+| UCI 选项 | 默认值 | 取值范围 / 格式 | 对应 `uarf-core` CLI | 说明 |
 |---|---|---|---|---|
 | `enabled` | `0` | `0` \| `1` | — | 服务总开关 |
 | `custom_ua` | `''` | 任意字符串（≤256B） | `-f <STR>` / `--ua` | 自定义替换 UA；留空为等长 `'F'` 填充 |
 | `queues` | `4` | `1–16`（init 接受正整数） | `-n <N>` / `--queues` | 并行 NFQUEUE 工作线程数 |
 | `queue_start` | `10010` | `0–65535`（区间不越界） | `-q <N>` / `--queue-start` | 起始 NFQUEUE 编号 |
 | `verbose` | `0` | `0` \| `1` | `-v` / `--verbose` | 输出单流分类与改写诊断日志到 `logread` |
-| `ebpf_enabled` | `1` | `0` \| `1` | `--ebpf /usr/lib/ua2f-rs/ua2f-ebpf` | 启用 Aya eBPF TC 快速路径 |
+| `ebpf_enabled` | `1` | `0` \| `1` | `--ebpf /usr/lib/uarf/uarf-ebpf` | 启用 Aya eBPF TC 快速路径 |
 | `lan_iface` | `'br-lan'` | 合法接口名（≤15 字符） | `--ebpf-iface <IFACE>` | eBPF TC 挂载口及桥接流表发现入口 |
 | `ebpf_dir` | `'ingress'` | `ingress` \| `egress` | `--ebpf-dir <DIR>` | TC Hook 方向 |
 | `handle_fw` | `1` | `0` \| `1` | — | 是否自动托管 `nftables` 与 `fw4` 规则；为 `0` 时由管理员自管防火墙 |
@@ -277,7 +277,7 @@ flowchart TD
 | `desync_inject_ttl` | `3` | `0–8` | `--desync-inject-ttl <N>` | 注入伪包的 TTL / Hop Limit |
 | `desync_ports` | `''` | 最多 8 个端口（如 `80,443`） | `--desync-ports <CSV>` | 限定 DPI Desync 作用端口；留空表示全端口 |
 
-> 补充：`ua2f-core` 另支持命令行参数 `--maxlen <N>`（默认 `16384`）调整单队列最大排队包数，供自管防火墙或高级手动运行场景使用。
+> 补充：`uarf-core` 另支持命令行参数 `--maxlen <N>`（默认 `16384`）调整单队列最大排队包数，供自管防火墙或高级手动运行场景使用。
 
 ---
 
@@ -285,44 +285,44 @@ flowchart TD
 
 ### 场景 A：日常高性能校园网 UA 改写（兼顾千兆硬件卸载）
 ```sh
-uci set ua2f_rs.main.enabled='1'
-uci set ua2f_rs.main.ebpf_enabled='1'
-uci set ua2f_rs.main.handle_fw='1'
-uci set ua2f_rs.main.bypass_443='1'
-uci set ua2f_rs.main.bypass_intranet='1'
-uci set ua2f_rs.main.flow_offload='auto'
-uci set ua2f_rs.main.ttl='0'
-uci set ua2f_rs.main.ipid_zero='0'
-uci commit ua2f_rs && /etc/init.d/ua2f-rs restart
+uci set uarf.main.enabled='1'
+uci set uarf.main.ebpf_enabled='1'
+uci set uarf.main.handle_fw='1'
+uci set uarf.main.bypass_443='1'
+uci set uarf.main.bypass_intranet='1'
+uci set uarf.main.flow_offload='auto'
+uci set uarf.main.ttl='0'
+uci set uarf.main.ipid_zero='0'
+uci commit uarf && /etc/init.d/uarf restart
 ```
 *特点*：HTTP 流量 100% 改写防泄漏，HTTPS/UDP/已分类非 HTTP 流量自动进入 `fw4` 硬件/软件流表卸载，几乎零 CPU 损耗。
 
 ### 场景 B：严格多维度防共享检测（UA + TTL + IPID + 时间戳 + QUIC + DPI）
 ```sh
-uci set ua2f_rs.main.enabled='1'
-uci set ua2f_rs.main.ebpf_enabled='1'
-uci set ua2f_rs.main.ttl='64'
-uci set ua2f_rs.main.ipid_zero='1'
-uci set ua2f_rs.main.tcp_ts_clear='1'
-uci set ua2f_rs.main.tcp_win='65535'
-uci set ua2f_rs.main.block_quic='1'
-uci set ua2f_rs.main.desync_reorder='1'
-uci set ua2f_rs.main.desync_inject='1'
-uci set ua2f_rs.main.desync_inject_ttl='3'
-uci set ua2f_rs.main.desync_ports='80,443'
-uci commit ua2f_rs && /etc/init.d/ua2f-rs restart
+uci set uarf.main.enabled='1'
+uci set uarf.main.ebpf_enabled='1'
+uci set uarf.main.ttl='64'
+uci set uarf.main.ipid_zero='1'
+uci set uarf.main.tcp_ts_clear='1'
+uci set uarf.main.tcp_win='65535'
+uci set uarf.main.block_quic='1'
+uci set uarf.main.desync_reorder='1'
+uci set uarf.main.desync_inject='1'
+uci set uarf.main.desync_inject_ttl='3'
+uci set uarf.main.desync_ports='80,443'
+uci commit uarf && /etc/init.d/uarf restart
 ```
 *特点*：覆盖 IPv4/IPv6 的 UA、TTL/Hop Limit、IPID、TCP Timestamp、SYN Window、QUIC 回退与首包乱序/伪包对抗；所有受保护流量（含 HTTPS/443 与非 HTTP TCP/UDP）自动采用逐包处理与崩溃 Fail-Closed 保护。
 
 ### 场景 C：仅消除时间戳与窗口特征（同时保留硬件卸载）
 ```sh
-uci set ua2f_rs.main.enabled='1'
-uci set ua2f_rs.main.ttl='0'
-uci set ua2f_rs.main.ipid_zero='0'
-uci set ua2f_rs.main.tcp_ts_clear='1'
-uci set ua2f_rs.main.tcp_win='65535'
-uci set ua2f_rs.main.flow_offload='auto'
-uci commit ua2f_rs && /etc/init.d/ua2f-rs restart
+uci set uarf.main.enabled='1'
+uci set uarf.main.ttl='0'
+uci set uarf.main.ipid_zero='0'
+uci set uarf.main.tcp_ts_clear='1'
+uci set uarf.main.tcp_win='65535'
+uci set uarf.main.flow_offload='auto'
+uci commit uarf && /etc/init.d/uarf restart
 ```
 *特点*：不触发逐包 L3 模式，非 HTTP 连接在 SYN 归一化后仍可进入硬件/软件流表卸载。
 
@@ -334,22 +334,22 @@ uci commit ua2f_rs && /etc/init.d/ua2f-rs restart
 
 ```sh
 # 1. 查看服务与 UBUS 运行状态
-ubus call service list '{"name":"ua2f-rs"}'
+ubus call service list '{"name":"uarf"}'
 
 # 2. 查看 NFQUEUE 绑定、队列长度与 copy_range（应为 65531）
 cat /proc/net/netfilter/nfnetlink_queue
 
 # 3. 核验 eBPF TCX / TC 是否挂载成功
-. /etc/init.d/ua2f-rs && ebpf_tc_attached br-lan && echo "ATTACHED" || echo "NOT ATTACHED"
+. /etc/init.d/uarf && ebpf_tc_attached br-lan && echo "ATTACHED" || echo "NOT ATTACHED"
 
 # 4. 查看托管 nftables 规则与命中计数
-nft list table inet ua2f_rs
+nft list table inet uarf
 
 # 5. 查看 fw4 门控流表卸载规则
 nft -a list chain inet fw4 forward | head -n 15
 
 # 6. 查看守护进程启动、告警与停机统计日志
-logread -e ua2f | tail -n 30
+logread -e uarf | tail -n 30
 ```
 
 ### 12.2 相关项目文档

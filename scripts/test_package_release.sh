@@ -10,11 +10,11 @@ bash -n "$ROOT/scripts/verify_package_release.sh"
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
-FAKE_BIN="$TMP_DIR/ua2f-core"
-FAKE_EBPF="$TMP_DIR/ua2f-ebpf"
-printf '\177ELFmock-ua2f-core\n' > "$FAKE_BIN"
+FAKE_BIN="$TMP_DIR/uarf-core"
+FAKE_EBPF="$TMP_DIR/uarf-ebpf"
+printf '\177ELFmock-uarf-core\n' > "$FAKE_BIN"
 chmod 0755 "$FAKE_BIN"
-printf '\177ELFmock-ua2f-ebpf\n' > "$FAKE_EBPF"
+printf '\177ELFmock-uarf-ebpf\n' > "$FAKE_EBPF"
 
 # 1. x86_64 with eBPF + leading 'v' version normalization
 bash "$ROOT/scripts/package_release.sh" \
@@ -29,13 +29,13 @@ bash "$ROOT/scripts/verify_package_release.sh" \
   --ebpf "$FAKE_EBPF" \
   --dist-dir "$TMP_DIR/dist-x86"
 
-# Negative check: --no-ebpf verifier must reject an archive that contains ua2f-ebpf
+# Negative check: --no-ebpf verifier must reject an archive that contains uarf-ebpf
 if bash "$ROOT/scripts/verify_package_release.sh" \
   --target x86_64-unknown-linux-musl \
   --version v0.1.0-git.abc1234 \
   --no-ebpf \
   --dist-dir "$TMP_DIR/dist-x86" >/dev/null 2>&1; then
-  echo "FAIL: verifier did not catch unexpected ua2f-ebpf when --no-ebpf was specified" >&2
+  echo "FAIL: verifier did not catch unexpected uarf-ebpf when --no-ebpf was specified" >&2
   exit 1
 fi
 

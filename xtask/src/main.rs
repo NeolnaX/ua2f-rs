@@ -21,9 +21,9 @@ fn run(cmd: &mut Command) -> Result<(), String> {
 
 fn build_ebpf(release: bool) -> Result<(), String> {
     let root = workspace_root();
-    let ebpf_dir = root.join("ua2f-ebpf");
+    let ebpf_dir = root.join("uarf-ebpf");
     if !ebpf_dir.join("Cargo.toml").exists() {
-        return Err("ua2f-ebpf/Cargo.toml not found".to_string());
+        return Err("uarf-ebpf/Cargo.toml not found".to_string());
     }
     let toolchain = env::var("EBPF_TOOLCHAIN").unwrap_or_else(|_| "nightly-2025-12-01".to_string());
     let mut cmd = Command::new("cargo");
@@ -39,11 +39,11 @@ fn build_ebpf(release: bool) -> Result<(), String> {
     }
     run(&mut cmd)?;
     if release {
-        let built = ebpf_dir.join("target/bpfel-unknown-none/release/ua2f-ebpf");
-        let openwrt_ebpf_dir = root.join("openwrt/ua2f-rs/files");
+        let built = ebpf_dir.join("target/bpfel-unknown-none/release/uarf-ebpf");
+        let openwrt_ebpf_dir = root.join("openwrt/uarf/files");
         if built.exists() && openwrt_ebpf_dir.exists() {
-            std::fs::copy(&built, openwrt_ebpf_dir.join("ua2f-ebpf"))
-                .map_err(|e| format!("failed to sync openwrt/ua2f-rs/files/ua2f-ebpf: {e}"))?;
+            std::fs::copy(&built, openwrt_ebpf_dir.join("uarf-ebpf"))
+                .map_err(|e| format!("failed to sync openwrt/uarf/files/uarf-ebpf: {e}"))?;
         }
     }
     Ok(())
@@ -71,7 +71,7 @@ fn build_core(release: bool, target: Option<&str>, no_ebpf: bool) -> Result<(), 
         cmd.arg(format!("+{toolchain}"));
     }
 
-    cmd.args(["build", "-p", "ua2f-core"]);
+    cmd.args(["build", "-p", "uarf-core"]);
     if release {
         cmd.arg("--release");
     }
@@ -131,7 +131,7 @@ mod tests {
         for target in ["mipsel-unknown-linux-musl", "mips-unknown-linux-musl"] {
             assert!(
                 !target_supports_ebpf(Some(target)),
-                "{target} lacks aya-obj bindings and must build ua2f-core with --no-default-features"
+                "{target} lacks aya-obj bindings and must build uarf-core with --no-default-features"
             );
             assert!(
                 target_needs_build_std(Some(target)),

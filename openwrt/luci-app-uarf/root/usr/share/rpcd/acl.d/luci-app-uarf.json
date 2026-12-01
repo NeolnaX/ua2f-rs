@@ -1,0 +1,14 @@
+{
+	"luci-app-uarf": {
+		"description": "Grant UCI and service access for luci-app-uarf",
+		"read": {
+			"ubus": {
+				"service": [ "list" ]
+			},
+			"uci": [ "uarf" ]
+		},
+		"write": {
+			"uci": [ "uarf" ]
+		}
+	}
+}

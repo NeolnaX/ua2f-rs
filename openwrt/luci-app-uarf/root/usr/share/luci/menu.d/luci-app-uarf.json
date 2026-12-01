@@ -1,0 +1,14 @@
+{
+	"admin/services/uarf": {
+		"title": "UARF",
+		"order": 65,
+		"action": {
+			"type": "view",
+			"path": "uarf"
+		},
+		"depends": {
+			"acl": [ "luci-app-uarf" ],
+			"uci": { "uarf": true }
+		}
+	}
+}

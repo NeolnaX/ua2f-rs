@@ -15,9 +15,9 @@ Usage: scripts/verify_package_release.sh --target <rust-triple> [options]
 
 Options:
   --target <TRIPLE>    Rust target triple (e.g. x86_64-unknown-linux-musl)
-  --version <VER>      Package version (default: parsed from ua2f-core/Cargo.toml)
-  --ebpf <PATH>        Expect ua2f-ebpf object in archives (path ignored during archive check)
-  --no-ebpf            Expect ua2f-ebpf object to be omitted from archives
+  --version <VER>      Package version (default: parsed from uarf-core/Cargo.toml)
+  --ebpf <PATH>        Expect uarf-ebpf object in archives (path ignored during archive check)
+  --no-ebpf            Expect uarf-ebpf object to be omitted from archives
   --dist-dir <DIR>     Directory containing built packages (default: ./dist)
 EOF
   exit 1
@@ -61,7 +61,7 @@ if [ -z "$TARGET" ]; then
 fi
 
 if [ -z "$VERSION" ]; then
-  VERSION="$(awk -F'"' '/^version[[:space:]]*=/ { print $2; exit }' "$ROOT/ua2f-core/Cargo.toml")"
+  VERSION="$(awk -F'"' '/^version[[:space:]]*=/ { print $2; exit }' "$ROOT/uarf-core/Cargo.toml")"
 fi
 CLEAN_VER="${VERSION#v}"
 
@@ -118,7 +118,7 @@ TMP_WORK="$(mktemp -d)"
 trap 'rm -rf "$TMP_WORK"' EXIT
 
 # 1. Verify standalone .tar.gz
-BUNDLE_NAME="ua2f-rs-v${CLEAN_VER}-${TARGET}"
+BUNDLE_NAME="uarf-v${CLEAN_VER}-${TARGET}"
 TARBALL="$DIST_DIR/${BUNDLE_NAME}.tar.gz"
 if [ ! -f "$TARBALL" ]; then
   echo "Error: tarball missing: $TARBALL" >&2
@@ -129,10 +129,10 @@ mkdir -p "$TMP_WORK/tarball"
 tar -xzf "$TARBALL" -C "$TMP_WORK/tarball"
 
 BUNDLE_ROOT="$TMP_WORK/tarball/$BUNDLE_NAME"
-assert_mode "$BUNDLE_ROOT/ua2f-core" "755"
-assert_mode "$BUNDLE_ROOT/openwrt/ua2f-rs.init" "755"
-assert_mode "$BUNDLE_ROOT/openwrt/95-ua2f-rs.hotplug" "755"
-assert_mode "$BUNDLE_ROOT/openwrt/ua2f_rs.config" "644"
+assert_mode "$BUNDLE_ROOT/uarf-core" "755"
+assert_mode "$BUNDLE_ROOT/openwrt/uarf.init" "755"
+assert_mode "$BUNDLE_ROOT/openwrt/95-uarf.hotplug" "755"
+assert_mode "$BUNDLE_ROOT/openwrt/uarf.config" "644"
 
 if [ -e "$BUNDLE_ROOT/openwrt/99-ua2f-offload.nft" ]; then
   echo "Error: obsolete 99-ua2f-offload.nft must not be packaged in $TARBALL" >&2
@@ -140,17 +140,17 @@ if [ -e "$BUNDLE_ROOT/openwrt/99-ua2f-offload.nft" ]; then
 fi
 
 if [ "$EXPECT_EBPF" -eq 1 ]; then
-  assert_mode "$BUNDLE_ROOT/ua2f-ebpf" "644"
+  assert_mode "$BUNDLE_ROOT/uarf-ebpf" "644"
 else
-  if [ -e "$BUNDLE_ROOT/ua2f-ebpf" ]; then
-    echo "Error: ua2f-ebpf must be omitted from $TARBALL when eBPF is disabled" >&2
+  if [ -e "$BUNDLE_ROOT/uarf-ebpf" ]; then
+    echo "Error: uarf-ebpf must be omitted from $TARBALL when eBPF is disabled" >&2
     exit 1
   fi
 fi
 
 # 2. Verify OpenWrt .ipk archive(s)
 for arch in "${OPKG_ARCHS[@]}"; do
-  IPK="$DIST_DIR/ua2f-rs_${CLEAN_VER}_${arch}.ipk"
+  IPK="$DIST_DIR/uarf_${CLEAN_VER}_${arch}.ipk"
   if [ ! -f "$IPK" ]; then
     echo "Error: ipk missing: $IPK" >&2
     exit 1
@@ -179,7 +179,7 @@ for arch in "${OPKG_ARCHS[@]}"; do
   sh -n "$IPK_WORK/control/postinst"
   sh -n "$IPK_WORK/control/prerm"
 
-  grep -qx "Package: ua2f-rs" "$IPK_WORK/control/control" || {
+  grep -qx "Package: uarf" "$IPK_WORK/control/control" || {
     echo "Error: missing Package header in $IPK" >&2
     exit 1
   }
@@ -195,22 +195,22 @@ for arch in "${OPKG_ARCHS[@]}"; do
     echo "Error: invalid Installed-Size in $IPK" >&2
     exit 1
   }
-  grep -qx "/etc/config/ua2f_rs" "$IPK_WORK/control/conffiles" || {
-    echo "Error: missing /etc/config/ua2f_rs in conffiles of $IPK" >&2
+  grep -qx "/etc/config/uarf" "$IPK_WORK/control/conffiles" || {
+    echo "Error: missing /etc/config/uarf in conffiles of $IPK" >&2
     exit 1
   }
 
   tar -xzf "$IPK_WORK/outer/data.tar.gz" -C "$IPK_WORK/data"
-  assert_mode "$IPK_WORK/data/usr/bin/ua2f-core" "755"
-  assert_mode "$IPK_WORK/data/etc/init.d/ua2f-rs" "755"
-  assert_mode "$IPK_WORK/data/etc/hotplug.d/iface/95-ua2f-rs" "755"
-  assert_mode "$IPK_WORK/data/etc/config/ua2f_rs" "644"
+  assert_mode "$IPK_WORK/data/usr/bin/uarf-core" "755"
+  assert_mode "$IPK_WORK/data/etc/init.d/uarf" "755"
+  assert_mode "$IPK_WORK/data/etc/hotplug.d/iface/95-uarf" "755"
+  assert_mode "$IPK_WORK/data/etc/config/uarf" "644"
 
   if [ "$EXPECT_EBPF" -eq 1 ]; then
-    assert_mode "$IPK_WORK/data/usr/lib/ua2f-rs/ua2f-ebpf" "644"
+    assert_mode "$IPK_WORK/data/usr/lib/uarf/uarf-ebpf" "644"
   else
-    if [ -e "$IPK_WORK/data/usr/lib/ua2f-rs/ua2f-ebpf" ]; then
-      echo "Error: ua2f-ebpf must be omitted from $IPK when eBPF is disabled" >&2
+    if [ -e "$IPK_WORK/data/usr/lib/uarf/uarf-ebpf" ]; then
+      echo "Error: uarf-ebpf must be omitted from $IPK when eBPF is disabled" >&2
       exit 1
     fi
   fi

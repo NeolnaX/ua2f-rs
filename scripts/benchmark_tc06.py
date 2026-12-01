@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """TC-06 Benchmark: 128-concurrency HTTP benchmark (1 KiB and 64 KiB responses)
-measuring requests/sec, throughput, ua2f-core VmRSS, and CPU time.
+measuring requests/sec, throughput, uarf-core VmRSS, and CPU time.
 """
 import concurrent.futures
 import http.server

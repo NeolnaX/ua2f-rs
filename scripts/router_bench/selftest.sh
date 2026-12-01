@@ -2,7 +2,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-BUILD_DIR="${BENCH_BUILD_DIR:-/tmp/ua2f-router-bench-build}"
+BUILD_DIR="${BENCH_BUILD_DIR:-/tmp/uarf-router-bench-build}"
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -172,8 +172,8 @@ cpu_raw = subprocess.check_output([
     "python3", render_py, "calc-cpu",
     "--before-stat", "cpu  1000 0 500 8000 0 100 400 0 0 0",
     "--after-stat",  "cpu  1100 0 600 8500 0 150 650 0 0 0",
-    "--before-proc", "1234 (ua2f-core) S 1 1 1 0 -1 4194304 0 0 0 0 10 5 0 0 20 0 5 0 100 0 0",
-    "--after-proc",  "1234 (ua2f-core) S 1 1 1 0 -1 4194304 0 0 0 0 35 30 0 0 20 0 5 0 100 0 0",
+    "--before-proc", "1234 (uarf-core) S 1 1 1 0 -1 4194304 0 0 0 0 10 5 0 0 20 0 5 0 100 0 0",
+    "--after-proc",  "1234 (uarf-core) S 1 1 1 0 -1 4194304 0 0 0 0 35 30 0 0 20 0 5 0 100 0 0",
     "--wall-sec", "2.0", "--user-hz", "100", "--rss-kb", "784", "--hwm-kb", "812"
 ], text=True)
 cpu = json.loads(cpu_raw)
@@ -183,8 +183,8 @@ assert cpu["sys_cpu_pct"] == 50.0 and cpu["sys_softirq_pct"] == 25.0, cpu
 # 2. parse-logs
 log_f = tmp / "sample.log"
 log_f.write_text(
-    "Nov 30 10:00:01 OWRT [ua2f-core] eBPF TC stats (br-lan ingress): seen=590228, ua_rewritten=82004, fallback_to_nfq=4000, ttl_rewritten=100, ipid_zeroed=100, tcp_ts_cleared=50, tcp_win_rewritten=50, quic_blocked=0\n"
-    "Nov 30 10:00:02 OWRT [ua2f-core] shutdown stats: packets=4512, l0_empty=512, l1_hits=0, not_http(43)=0, keepalive(44)=4000, close_offload(45)=128, ua_rewritten=4000, l3_mutated=0, ttl_rewritten=0, ipid_zeroed=0, tcp_ts_cleared=0, tcp_win_rewritten=0, quic_blocked=0, desync_reordered=128, desync_injected=0, ct_destroyed=0, active_sessions=0\n",
+    "Nov 30 10:00:01 OWRT [uarf-core] eBPF TC stats (br-lan ingress): seen=590228, ua_rewritten=82004, fallback_to_nfq=4000, ttl_rewritten=100, ipid_zeroed=100, tcp_ts_cleared=50, tcp_win_rewritten=50, quic_blocked=0\n"
+    "Nov 30 10:00:02 OWRT [uarf-core] shutdown stats: packets=4512, l0_empty=512, l1_hits=0, not_http(43)=0, keepalive(44)=4000, close_offload(45)=128, ua_rewritten=4000, l3_mutated=0, ttl_rewritten=0, ipid_zeroed=0, tcp_ts_cleared=0, tcp_win_rewritten=0, quic_blocked=0, desync_reordered=128, desync_injected=0, ct_destroyed=0, active_sessions=0\n",
     encoding="utf-8"
 )
 parsed = json.loads(subprocess.check_output(["python3", render_py, "parse-logs", "--log-file", str(log_f)], text=True))

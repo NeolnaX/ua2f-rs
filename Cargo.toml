@@ -1,12 +1,12 @@
 [workspace]
 resolver = "2"
 members = [
-    "ua2f-common",
-    "ua2f-core",
+    "uarf-common",
+    "uarf-core",
     "xtask",
 ]
 exclude = [
-    "ua2f-ebpf",
+    "uarf-ebpf",
 ]
 
 [profile.release]

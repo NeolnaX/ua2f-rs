@@ -7,8 +7,8 @@ source "$SCRIPT_DIR/lifecycle.sh"
 
 ROUTER="root@192.168.23.1"
 ROUTER_IP=""
-BUILD_DIR="${BENCH_BUILD_DIR:-/tmp/ua2f-router-bench-build}"
-OUT_DIR="/tmp/ua2f-router-bench-results-$(date +%Y%m%d-%H%M%S)"
+BUILD_DIR="${BENCH_BUILD_DIR:-/tmp/uarf-router-bench-build}"
+OUT_DIR="/tmp/uarf-router-bench-results-$(date +%Y%m%d-%H%M%S)"
 MODES_ARG="all"
 SCALE="full"
 LAN_IFACE="br-lan"
@@ -21,7 +21,7 @@ Usage: $0 [options]
 Options:
   --router <user@host>   Router SSH target (default: root@192.168.23.1)
   --router-ip <ip>       Router LAN IP for traffic target (default: derived from --router)
-  --build-dir <dir>      Directory with built bench_srv_aarch64 & bench_cli (default: /tmp/ua2f-router-bench-build)
+  --build-dir <dir>      Directory with built bench_srv_aarch64 & bench_cli (default: /tmp/uarf-router-bench-build)
   --out-dir <dir>        Output directory for results.json, report.md & raw logs
   --modes <all|csv>      Modes to run: direct,ebpf_default,nfq_only,ebpf_l3_l4,full_desync (default: all)
   --scale <full|quick>   Workload scale: full (default) or quick (smoke)
@@ -116,7 +116,7 @@ BENCH_SRV_ARM="$BUILD_DIR/bench_srv_aarch64"
 mkdir -p "$OUT_DIR/raw"
 RAW_DIR="$OUT_DIR/raw"
 
-SSH_CTL="/tmp/ua2f-bench-ssh-$$.sock"
+SSH_CTL="/tmp/uarf-bench-ssh-$$.sock"
 SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=8 -o ServerAliveInterval=5 -o StrictHostKeyChecking=accept-new)
 if [ "$USE_MUX" -eq 1 ]; then
     SSH_OPTS+=(-o ControlMaster=auto -o "ControlPath=$SSH_CTL" -o ControlPersist=120)
@@ -155,7 +155,7 @@ wait_router_tcx_attached() {
             ifidx=\$(cat /sys/class/net/${LAN_IFACE}/ifindex 2>/dev/null) || exit 1
             for c in /proc/[0-9]*/comm; do
                 [ -r \"\$c\" ] || continue
-                [ \"\$(cat \"\$c\" 2>/dev/null)\" = 'ua2f-core' ] || continue
+                [ \"\$(cat \"\$c\" 2>/dev/null)\" = 'uarf-core' ] || continue
                 p=\"\${c%/comm}\"; p=\"\${p##*/}\"
                 skip=0
                 for old in ${exclude_pids}; do
@@ -191,7 +191,7 @@ wait_router_nfq_ready() {
             found=0
             for c in /proc/[0-9]*/comm; do
                 [ -r \"\$c\" ] || continue
-                [ \"\$(cat \"\$c\" 2>/dev/null)\" = 'ua2f-core' ] || continue
+                [ \"\$(cat \"\$c\" 2>/dev/null)\" = 'uarf-core' ] || continue
                 p=\"\${c%/comm}\"; p=\"\${p##*/}\"
                 skip=0
                 for old in ${exclude_pids}; do
@@ -211,12 +211,12 @@ wait_router_nfq_ready() {
     return 1
 }
 
-get_router_ua2f_pids() {
+get_router_uarf_pids() {
     rsh "
         out=''
         for c in /proc/[0-9]*/comm; do
             [ -r \"\$c\" ] || continue
-            [ \"\$(cat \"\$c\" 2>/dev/null)\" = 'ua2f-core' ] || continue
+            [ \"\$(cat \"\$c\" 2>/dev/null)\" = 'uarf-core' ] || continue
             p=\"\${c%/comm}\"; p=\"\${p##*/}\"
             out=\"\${out}\${out:+ }\$p\"
         done
@@ -226,13 +226,13 @@ get_router_ua2f_pids() {
 
 ensure_bench_forward_rules() {
     rsh "
-        for h in \$(nft -a list chain inet fw4 forward 2>/dev/null | awk '/ua2f-bench-allow/ {print \$NF}'); do
+        for h in \$(nft -a list chain inet fw4 forward 2>/dev/null | awk '/uarf-bench-allow/ {print \$NF}'); do
             nft delete rule inet fw4 forward handle \"\$h\" 2>/dev/null || true
         done
         # A zone jump can reject the test veth before the final handle_reject.
         # Put these narrowly scoped test-only accepts ahead of zone dispatch.
-        nft insert rule inet fw4 forward iifname \"${LAN_IFACE}\" oifname \"veth-wan\" accept comment '\"ua2f-bench-allow\"' &&
-        nft insert rule inet fw4 forward iifname \"veth-wan\" oifname \"${LAN_IFACE}\" ct state established,related accept comment '\"ua2f-bench-allow\"'
+        nft insert rule inet fw4 forward iifname \"${LAN_IFACE}\" oifname \"veth-wan\" accept comment '\"uarf-bench-allow\"' &&
+        nft insert rule inet fw4 forward iifname \"veth-wan\" oifname \"${LAN_IFACE}\" ct state established,related accept comment '\"uarf-bench-allow\"'
     "
 }
 
@@ -256,8 +256,8 @@ cleanup() {
             for p in \$(ip netns pids ns_wan 2>/dev/null); do
                 kill -9 \"\$p\" 2>/dev/null || true
             done
-            nft delete table inet ua2f_bench_dnat 2>/dev/null || true
-            for h in \$(nft -a list chain inet fw4 forward 2>/dev/null | awk '/ua2f-bench-allow/ {print \$NF}'); do
+            nft delete table inet uarf_bench_dnat 2>/dev/null || true
+            for h in \$(nft -a list chain inet fw4 forward 2>/dev/null | awk '/uarf-bench-allow/ {print \$NF}'); do
                 nft delete rule inet fw4 forward handle \"\$h\" 2>/dev/null || true
             done
             ip netns del ns_wan 2>/dev/null || true
@@ -267,24 +267,24 @@ cleanup() {
 
         if [ "$UCI_BACKUP_READY" -eq 1 ]; then
             local old_pids
-            old_pids="$(get_router_ua2f_pids)"
+            old_pids="$(get_router_uarf_pids)"
             if ! restore_router_config; then
                 exit 1
             fi
 
             local orig_en orig_ebpf
-            orig_en="$(rsh "uci -q get ua2f_rs.main.enabled || echo 0" 2>/dev/null || echo 0)"
-            orig_ebpf="$(rsh "uci -q get ua2f_rs.main.ebpf_enabled || echo 1" 2>/dev/null || echo 1)"
+            orig_en="$(rsh "uci -q get uarf.main.enabled || echo 0" 2>/dev/null || echo 0)"
+            orig_ebpf="$(rsh "uci -q get uarf.main.ebpf_enabled || echo 1" 2>/dev/null || echo 1)"
             if [ "$orig_en" = "1" ] && [ "$orig_ebpf" = "1" ]; then
-                log "==> [CLEANUP] Waiting for restored ua2f-rs TCX attachment (up to 25s)..."
+                log "==> [CLEANUP] Waiting for restored uarf TCX attachment (up to 25s)..."
                 local attach_s
                 if attach_s="$(wait_router_tcx_attached "$old_pids" 25)"; then
-                    log "==> [CLEANUP] Restored ua2f-rs TCX attached cleanly in ${attach_s}s."
+                    log "==> [CLEANUP] Restored uarf TCX attached cleanly in ${attach_s}s."
                 else
-                    log "WARNING: Restored ua2f-rs did not show TCX link within 25s; please verify on router."
+                    log "WARNING: Restored uarf did not show TCX link within 25s; please verify on router."
                 fi
             else
-                log "==> [CLEANUP] Restored original /etc/config/ua2f_rs (enabled=${orig_en}, ebpf_enabled=${orig_ebpf})."
+                log "==> [CLEANUP] Restored original /etc/config/uarf (enabled=${orig_en}, ebpf_enabled=${orig_ebpf})."
             fi
         fi
     fi
@@ -296,7 +296,7 @@ cleanup() {
 }
 install_cleanup_traps
 
-log "==> Checking router SSH connectivity and backing up /etc/config/ua2f_rs..."
+log "==> Checking router SSH connectivity and backing up /etc/config/uarf..."
 ROUTER_UNAME="$(rsh "uname -a")"
 ROUTER_CPUS="$(rsh "grep -c '^processor' /proc/cpuinfo 2>/dev/null || echo 4")"
 ROUTER_MEM_KB="$(rsh "awk '/MemTotal:/ {print \$2}' /proc/meminfo 2>/dev/null || echo 0")"
@@ -316,7 +316,7 @@ rsh "
     if [ -f /tmp/ua_bench_srv.pid ]; then kill \$(cat /tmp/ua_bench_srv.pid) 2>/dev/null || true; fi
     if [ -f /tmp/ua_bench_iperf3.pid ]; then kill \$(cat /tmp/ua_bench_iperf3.pid) 2>/dev/null || true; fi
     for p in \$(ip netns pids ns_wan 2>/dev/null); do kill -9 \"\$p\" 2>/dev/null || true; done
-    nft delete table inet ua2f_bench_dnat 2>/dev/null || true
+    nft delete table inet uarf_bench_dnat 2>/dev/null || true
     ip netns del ns_wan 2>/dev/null || true
     ip link del veth-wan 2>/dev/null || true
 
@@ -331,7 +331,7 @@ rsh "
     ip link set veth-wan up
 
     nft -f - <<'NFT_EOF'
-table inet ua2f_bench_dnat {
+table inet uarf_bench_dnat {
     chain prerouting {
         type nat hook prerouting priority dstnat - 5; policy accept;
         iifname \"${LAN_IFACE}\" ip daddr ${ROUTER_IP} tcp dport 18080 dnat to 198.51.101.2:18080
@@ -397,95 +397,95 @@ PY_META
 configure_mode() {
     local mode="$1"
     local old_pids
-    old_pids="$(get_router_ua2f_pids)"
+    old_pids="$(get_router_uarf_pids)"
 
     # Base UCI reset (clean deterministic values for every option)
     local uci_cmds="
-uci set ua2f_rs.main.custom_ua=''
-uci set ua2f_rs.main.queues='4'
-uci set ua2f_rs.main.queue_start='10010'
-uci set ua2f_rs.main.lan_iface='${LAN_IFACE}'
-uci set ua2f_rs.main.ebpf_dir='ingress'
-uci set ua2f_rs.main.handle_fw='1'
-uci set ua2f_rs.main.flow_offload='auto'
-uci set ua2f_rs.main.flow_devices=''
-uci set ua2f_rs.main.bypass_443='1'
-uci set ua2f_rs.main.bypass_intranet='0'
-uci set ua2f_rs.main.verbose='0'
-uci set ua2f_rs.main.ttl='0'
-uci set ua2f_rs.main.ipid_zero='0'
-uci set ua2f_rs.main.tcp_ts_clear='0'
-uci set ua2f_rs.main.tcp_win='0'
-uci set ua2f_rs.main.block_quic='0'
-uci set ua2f_rs.main.desync_reorder='0'
-uci set ua2f_rs.main.desync_reorder_bytes='1500'
-uci set ua2f_rs.main.desync_reorder_packets='8'
-uci set ua2f_rs.main.desync_inject='0'
-uci set ua2f_rs.main.desync_inject_ttl='3'
-uci set ua2f_rs.main.desync_ports=''
+uci set uarf.main.custom_ua=''
+uci set uarf.main.queues='4'
+uci set uarf.main.queue_start='10010'
+uci set uarf.main.lan_iface='${LAN_IFACE}'
+uci set uarf.main.ebpf_dir='ingress'
+uci set uarf.main.handle_fw='1'
+uci set uarf.main.flow_offload='auto'
+uci set uarf.main.flow_devices=''
+uci set uarf.main.bypass_443='1'
+uci set uarf.main.bypass_intranet='0'
+uci set uarf.main.verbose='0'
+uci set uarf.main.ttl='0'
+uci set uarf.main.ipid_zero='0'
+uci set uarf.main.tcp_ts_clear='0'
+uci set uarf.main.tcp_win='0'
+uci set uarf.main.block_quic='0'
+uci set uarf.main.desync_reorder='0'
+uci set uarf.main.desync_reorder_bytes='1500'
+uci set uarf.main.desync_reorder_packets='8'
+uci set uarf.main.desync_inject='0'
+uci set uarf.main.desync_inject_ttl='3'
+uci set uarf.main.desync_ports=''
 "
     case "$mode" in
         direct)
             uci_cmds+="
-uci set ua2f_rs.main.enabled='0'
-uci set ua2f_rs.main.ebpf_enabled='0'
+uci set uarf.main.enabled='0'
+uci set uarf.main.ebpf_enabled='0'
 "
             ;;
         ebpf_default)
             uci_cmds+="
-uci set ua2f_rs.main.enabled='1'
-uci set ua2f_rs.main.ebpf_enabled='1'
+uci set uarf.main.enabled='1'
+uci set uarf.main.ebpf_enabled='1'
 "
             ;;
         nfq_only)
             uci_cmds+="
-uci set ua2f_rs.main.enabled='1'
-uci set ua2f_rs.main.ebpf_enabled='0'
+uci set uarf.main.enabled='1'
+uci set uarf.main.ebpf_enabled='0'
 "
             ;;
         ebpf_l3_l4)
             # bypass_intranet=0 ensures br-lan ingress eBPF runs full L3/L4 rewrites before prerouting DNAT
             uci_cmds+="
-uci set ua2f_rs.main.enabled='1'
-uci set ua2f_rs.main.ebpf_enabled='1'
-uci set ua2f_rs.main.bypass_intranet='0'
-uci set ua2f_rs.main.ttl='64'
-uci set ua2f_rs.main.ipid_zero='1'
-uci set ua2f_rs.main.tcp_ts_clear='1'
-uci set ua2f_rs.main.tcp_win='65535'
-uci set ua2f_rs.main.block_quic='1'
+uci set uarf.main.enabled='1'
+uci set uarf.main.ebpf_enabled='1'
+uci set uarf.main.bypass_intranet='0'
+uci set uarf.main.ttl='64'
+uci set uarf.main.ipid_zero='1'
+uci set uarf.main.tcp_ts_clear='1'
+uci set uarf.main.tcp_win='65535'
+uci set uarf.main.block_quic='1'
 "
             ;;
         full_desync)
             uci_cmds+="
-uci set ua2f_rs.main.enabled='1'
-uci set ua2f_rs.main.ebpf_enabled='1'
-uci set ua2f_rs.main.bypass_intranet='0'
-uci set ua2f_rs.main.ttl='64'
-uci set ua2f_rs.main.ipid_zero='1'
-uci set ua2f_rs.main.tcp_ts_clear='1'
-uci set ua2f_rs.main.tcp_win='65535'
-uci set ua2f_rs.main.block_quic='1'
-uci set ua2f_rs.main.desync_reorder='1'
-uci set ua2f_rs.main.desync_reorder_bytes='8'
-uci set ua2f_rs.main.desync_reorder_packets='1'
-uci set ua2f_rs.main.desync_inject='1'
-uci set ua2f_rs.main.desync_inject_ttl='3'
-uci set ua2f_rs.main.desync_ports='80,18080'
+uci set uarf.main.enabled='1'
+uci set uarf.main.ebpf_enabled='1'
+uci set uarf.main.bypass_intranet='0'
+uci set uarf.main.ttl='64'
+uci set uarf.main.ipid_zero='1'
+uci set uarf.main.tcp_ts_clear='1'
+uci set uarf.main.tcp_win='65535'
+uci set uarf.main.block_quic='1'
+uci set uarf.main.desync_reorder='1'
+uci set uarf.main.desync_reorder_bytes='8'
+uci set uarf.main.desync_reorder_packets='1'
+uci set uarf.main.desync_inject='1'
+uci set uarf.main.desync_inject_ttl='3'
+uci set uarf.main.desync_ports='80,18080'
 "
             ;;
     esac
 
     rsh "
-        /etc/init.d/ua2f-rs stop >/dev/null 2>&1 || true
+        /etc/init.d/uarf stop >/dev/null 2>&1 || true
         sleep 1
         ${uci_cmds}
-        uci commit ua2f_rs
+        uci commit uarf
     "
 
-    local marker="UA2F_BENCH_START_${mode}_$$_$(date +%s)"
+    local marker="UARF_BENCH_START_${mode}_$$_$(date +%s)"
     CURRENT_MARKER="$marker"
-    rsh "logger -t ua2f-bench '${marker}'"
+    rsh "logger -t uarf-bench '${marker}'"
 
     CURRENT_EBPF_ATTACHED="false"
     CURRENT_EBPF_ATTACH_SEC="null"
@@ -497,8 +497,8 @@ uci set ua2f_rs.main.desync_ports='80,18080'
         return 0
     fi
 
-    old_pids="$(get_router_ua2f_pids)"
-    rsh "/etc/init.d/ua2f-rs start"
+    old_pids="$(get_router_uarf_pids)"
+    rsh "/etc/init.d/uarf start"
 
     if [ "$mode" = "nfq_only" ]; then
         if wait_router_nfq_ready "$old_pids" 12; then
@@ -518,7 +518,7 @@ uci set ua2f_rs.main.desync_ports='80,18080'
         # Wait for post-start reconcile child (if any) to settle before running traffic
         rsh "
             i=0
-            while [ -f /var/run/ua2f-rs.reconcile.pid ] && [ \"\$i\" -lt 20 ]; do
+            while [ -f /var/run/uarf.reconcile.pid ] && [ \"\$i\" -lt 20 ]; do
                 sleep 1
                 i=\$((i + 1))
             done
@@ -537,7 +537,7 @@ sample_router_snapshot() {
             pid=''
             for c in /proc/[0-9]*/comm; do
                 [ -r \"\$c\" ] || continue
-                [ \"\$(cat \"\$c\" 2>/dev/null)\" = 'ua2f-core' ] || continue
+                [ \"\$(cat \"\$c\" 2>/dev/null)\" = 'uarf-core' ] || continue
                 p=\"\${c%/comm}\"; pid=\"\${p##*/}\"
                 break
             done
@@ -685,13 +685,13 @@ stop_and_capture_logs() {
 
     if [ "$mode" != "direct" ]; then
         rsh "
-            /etc/init.d/ua2f-rs stop >/dev/null 2>&1 || true
+            /etc/init.d/uarf stop >/dev/null 2>&1 || true
             i=0
             while [ \"\$i\" -lt 20 ]; do
                 alive=0
                 for c in /proc/[0-9]*/comm; do
                     [ -r \"\$c\" ] || continue
-                    [ \"\$(cat \"\$c\" 2>/dev/null)\" = 'ua2f-core' ] && alive=1 && break
+                    [ \"\$(cat \"\$c\" 2>/dev/null)\" = 'uarf-core' ] && alive=1 && break
                 done
                 [ \"\$alive\" -eq 0 ] && break
                 sleep 1

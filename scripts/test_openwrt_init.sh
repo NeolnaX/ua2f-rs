@@ -1,17 +1,17 @@
 #!/bin/sh
-# POSIX shell tests for openwrt/ua2f-rs/files/ua2f-rs.init and 95-ua2f-rs.hotplug.
+# POSIX shell tests for openwrt/uarf/files/uarf.init and 95-uarf.hotplug.
 set -eu
 
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
-INIT_FILE="$ROOT/openwrt/ua2f-rs/files/ua2f-rs.init"
-HOTPLUG_FILE="$ROOT/openwrt/ua2f-rs/files/95-ua2f-rs.hotplug"
+INIT_FILE="$ROOT/openwrt/uarf/files/uarf.init"
+HOTPLUG_FILE="$ROOT/openwrt/uarf/files/95-uarf.hotplug"
 
 # 1. Syntax checks and canonical single-source assertions
 sh -n "$INIT_FILE"
 sh -n "$HOTPLUG_FILE"
 
-if [ -e "$ROOT/scripts/openwrt/ua2f-rs.init" ]; then
-	echo "FAIL: duplicate scripts/openwrt/ua2f-rs.init should not exist" >&2
+if [ -e "$ROOT/scripts/openwrt/uarf.init" ]; then
+	echo "FAIL: duplicate scripts/openwrt/uarf.init should not exist" >&2
 	exit 1
 fi
 if [ -e "$ROOT/scripts/openwrt/99-ua2f-offload.nft" ]; then
@@ -20,10 +20,10 @@ if [ -e "$ROOT/scripts/openwrt/99-ua2f-offload.nft" ]; then
 fi
 
 # The LuCI form range and the init-script validation must agree, otherwise the
-# UI can accept a value that procd/ua2f-core then rejects (or hide a valid one).
-JS_VIEW="$ROOT/openwrt/luci-app-ua2f-rs/htdocs/luci-static/resources/view/ua2f_rs.js"
-POT_FILE="$ROOT/openwrt/luci-app-ua2f-rs/po/templates/ua2f-rs.pot"
-PO_FILE="$ROOT/openwrt/luci-app-ua2f-rs/po/zh_Hans/ua2f-rs.po"
+# UI can accept a value that procd/uarf-core then rejects (or hide a valid one).
+JS_VIEW="$ROOT/openwrt/luci-app-uarf/htdocs/luci-static/resources/view/uarf.js"
+POT_FILE="$ROOT/openwrt/luci-app-uarf/po/templates/uarf.pot"
+PO_FILE="$ROOT/openwrt/luci-app-uarf/po/zh_Hans/uarf.po"
 JS_TTL_LINE="$(awk "/'desync_inject_ttl'/ { print NR; exit }" "$JS_VIEW")"
 [ -n "$JS_TTL_LINE" ] || {
 	echo "FAIL: desync_inject_ttl option not found in $JS_VIEW" >&2
@@ -64,7 +64,7 @@ assert_contains() {
 
 # Guard against LuCI/init drift: both must describe the same 0..N range.
 assert_eq "$JS_INJECT_TTL_MAX" "$INIT_INJECT_TTL_MAX" \
-	"LuCI desync_inject_ttl range(0,N) must match ua2f-rs.init validation 0..N"
+	"LuCI desync_inject_ttl range(0,N) must match uarf.init validation 0..N"
 
 assert_not_contains() {
 	case "$1" in
@@ -84,19 +84,19 @@ assert_rejects_start_and_reload() {
 setup_sandbox() {
 	SANDBOX="$TMP_ROOT/$1"
 	mkdir -p "$SANDBOX/sys/class/net" "$SANDBOX/proc" "$SANDBOX/run"
-	UA2F_RUNTIME_NFT="$SANDBOX/run/ua2f-rs.nft"
-	UA2F_FW4_PATCHED_FLAG="$SANDBOX/run/ua2f-rs.fw4_patched"
-	UA2F_SYSFS_NET="$SANDBOX/sys/class/net"
-	UA2F_PROC_DIR="$SANDBOX/proc"
-	UA2F_PROG="$SANDBOX/ua2f-core"
-	UA2F_EBPF_OBJ="$SANDBOX/ua2f-ebpf"
-	UA2F_FW_INIT="$SANDBOX/no-such-firewall-init"
-	UA2F_RECONCILE_PID_FILE="$SANDBOX/run/ua2f-rs.reconcile.pid"
-	UA2F_RECONCILE_TOKEN_FILE="$SANDBOX/run/ua2f-rs.reconcile.token"
-	UA2F_RECONCILE_SYNC=1
-	UA2F_RECONCILE_DELAY=0
-	export UA2F_RUNTIME_NFT UA2F_FW4_PATCHED_FLAG UA2F_SYSFS_NET UA2F_PROC_DIR UA2F_PROG UA2F_EBPF_OBJ UA2F_FW_INIT
-	export UA2F_RECONCILE_PID_FILE UA2F_RECONCILE_TOKEN_FILE UA2F_RECONCILE_SYNC UA2F_RECONCILE_DELAY
+	UARF_RUNTIME_NFT="$SANDBOX/run/uarf.nft"
+	UARF_FW4_PATCHED_FLAG="$SANDBOX/run/uarf.fw4_patched"
+	UARF_SYSFS_NET="$SANDBOX/sys/class/net"
+	UARF_PROC_DIR="$SANDBOX/proc"
+	UARF_PROG="$SANDBOX/uarf-core"
+	UARF_EBPF_OBJ="$SANDBOX/uarf-ebpf"
+	UARF_FW_INIT="$SANDBOX/no-such-firewall-init"
+	UARF_RECONCILE_PID_FILE="$SANDBOX/run/uarf.reconcile.pid"
+	UARF_RECONCILE_TOKEN_FILE="$SANDBOX/run/uarf.reconcile.token"
+	UARF_RECONCILE_SYNC=1
+	UARF_RECONCILE_DELAY=0
+	export UARF_RUNTIME_NFT UARF_FW4_PATCHED_FLAG UARF_SYSFS_NET UARF_PROC_DIR UARF_PROG UARF_EBPF_OBJ UARF_FW_INIT
+	export UARF_RECONCILE_PID_FILE UARF_RECONCILE_TOKEN_FILE UARF_RECONCILE_SYNC UARF_RECONCILE_DELAY
 
 	NFT_LOG="$SANDBOX/nft.log"
 	LOG_FILE="$SANDBOX/syslog.log"
@@ -262,8 +262,8 @@ nft() {
 		return 0
 	fi
 
-	if [ "${1:-}" = "delete" ] && [ "${2:-}" = "table" ] && [ "${3:-}" = "inet" ] && [ "${4:-}" = "ua2f_rs" ]; then
-		rm -f "$SANDBOX/loaded_ua2f_rs.nft"
+	if [ "${1:-}" = "delete" ] && [ "${2:-}" = "table" ] && [ "${3:-}" = "inet" ] && [ "${4:-}" = "uarf" ]; then
+		rm -f "$SANDBOX/loaded_uarf.nft"
 		return 0
 	fi
 
@@ -287,7 +287,7 @@ nft() {
 			echo "Error: Could not process rule: No such file or directory pppoe-wan" >&2
 			return 1
 		fi
-		cp "$content_file" "$SANDBOX/loaded_ua2f_rs.nft"
+		cp "$content_file" "$SANDBOX/loaded_uarf.nft"
 		return 0
 	fi
 
@@ -332,14 +332,14 @@ modprobe() { :; }
 # Reapplying rules must be atomic, and a failed transaction must retain dispatch.
 setup_sandbox "atomic_reload"
 start_service
-SAVED_RULESET="$(cat "$SANDBOX/loaded_ua2f_rs.nft")"
-assert_contains "$SAVED_RULESET" 'add table inet ua2f_rs' "idempotent table creation in transaction"
-assert_contains "$SAVED_RULESET" 'delete table inet ua2f_rs' "replacement deletion inside transaction"
-assert_not_contains "$(cat "$NFT_LOG")" 'nft delete table inet ua2f_rs' "no standalone delete on setup"
+SAVED_RULESET="$(cat "$SANDBOX/loaded_uarf.nft")"
+assert_contains "$SAVED_RULESET" 'add table inet uarf' "idempotent table creation in transaction"
+assert_contains "$SAVED_RULESET" 'delete table inet uarf' "replacement deletion inside transaction"
+assert_not_contains "$(cat "$NFT_LOG")" 'nft delete table inet uarf' "no standalone delete on setup"
 MOCK_NFT_ALL_FAIL=1
 if reload_fw; then fail "atomic reload failure accepted"; fi
-assert_eq "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "$SAVED_RULESET" "failed reload retains old NFQUEUE table"
-assert_eq "$(cat "$UA2F_RUNTIME_NFT")" "$SAVED_RULESET" "failed reload does not publish rejected rules"
+assert_eq "$(cat "$SANDBOX/loaded_uarf.nft")" "$SAVED_RULESET" "failed reload retains old NFQUEUE table"
+assert_eq "$(cat "$UARF_RUNTIME_NFT")" "$SAVED_RULESET" "failed reload does not publish rejected rules"
 
 # --- Test 2: discover_flow_devices with DSA bridge + PPPoE lower device + filtering ---
 for l3_option in ttl ipid_zero; do
@@ -348,7 +348,7 @@ for l3_option in ttl ipid_zero; do
 		UCI_ebpf_enabled="$ebpf"
 		if [ "$l3_option" = ttl ]; then UCI_ttl=64; else UCI_ipid_zero=1; fi
 		start_service
-		RULES="$(cat "$SANDBOX/loaded_ua2f_rs.nft")"
+		RULES="$(cat "$SANDBOX/loaded_uarf.nft")"
 		assert_not_contains "$RULES" 'ct direction original ct mark 43 return' "L3 must inspect classified TCP too"
 		assert_contains "$RULES" 'meta l4proto udp ct direction original counter queue num 10010-10013' "L3 must inspect UDP"
 		assert_not_contains "$RULES" 'flow add' "L3 must not use flow offload"
@@ -360,7 +360,7 @@ done
 
 setup_sandbox "ua_only_fastpaths"
 start_service
-RULES="$(cat "$SANDBOX/loaded_ua2f_rs.nft")"
+RULES="$(cat "$SANDBOX/loaded_uarf.nft")"
 assert_contains "$RULES" 'ct direction original ct mark 43 return' "UA-only retains non-HTTP bypass"
 assert_contains "$RULES" 'tcp dport 443 return' "UA-only retains HTTPS bypass"
 assert_not_contains "$RULES" 'meta l4proto udp ct direction original counter queue' "UA-only does not queue UDP"
@@ -371,12 +371,12 @@ assert_contains "$(cat "$FW4_CHAIN")" 'offload UDP' "UA-only retains UDP offload
 # dispatch survives the actual stop boundary, including a failed next start.
 stop() {
 	stop_service
-	[ -e "$SANDBOX/loaded_ua2f_rs.nft" ] || fail "restart removed dispatch during stop"
-	assert_not_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" ' bypass' "restart stop must fail closed"
+	[ -e "$SANDBOX/loaded_uarf.nft" ] || fail "restart removed dispatch during stop"
+	assert_not_contains "$(cat "$SANDBOX/loaded_uarf.nft")" ' bypass' "restart stop must fail closed"
 	printf 'stopped\n' >> "$SANDBOX/restart.log"
 }
 start() {
-	[ -e "$SANDBOX/loaded_ua2f_rs.nft" ] || fail "dispatch missing before new start"
+	[ -e "$SANDBOX/loaded_uarf.nft" ] || fail "dispatch missing before new start"
 	[ "${MOCK_START_FAIL:-0}" -eq 0 ] || return 1
 	start_service
 }
@@ -384,10 +384,10 @@ setup_sandbox "restart_retains_dispatch"
 start_service
 restart
 assert_contains "$(cat "$SANDBOX/restart.log")" stopped "restart calls stop wrapper"
-assert_not_contains "$(cat "$NFT_LOG")" 'nft delete table inet ua2f_rs' "restart never removes dispatch"
+assert_not_contains "$(cat "$NFT_LOG")" 'nft delete table inet uarf' "restart never removes dispatch"
 MOCK_START_FAIL=1
 if restart; then fail "restart swallowed start failure"; fi
-[ -e "$SANDBOX/loaded_ua2f_rs.nft" ] || fail "failed restart must retain protection"
+[ -e "$SANDBOX/loaded_uarf.nft" ] || fail "failed restart must retain protection"
 MOCK_START_FAIL=0
 reload_service
 MOCK_NFT_ALL_FAIL=1
@@ -395,15 +395,15 @@ STOP_COUNT="$(wc -l < "$SANDBOX/restart.log")"
 if restart; then fail "restart accepted failed safe-rule preflight"; fi
 assert_eq "$(wc -l < "$SANDBOX/restart.log")" "$STOP_COUNT" "failed preflight must not stop old daemon"
 MOCK_NFT_ALL_FAIL=0
-printf '%s\n' legacy-token > "$UA2F_RECONCILE_TOKEN_FILE"
+printf '%s\n' legacy-token > "$UARF_RECONCILE_TOKEN_FILE"
 UCI_ttl=999
 if restart; then fail "restart accepted invalid UCI preflight"; fi
-[ -f "$UA2F_RECONCILE_TOKEN_FILE" ] || fail "invalid UCI cancelled the active generation"
+[ -f "$UARF_RECONCILE_TOKEN_FILE" ] || fail "invalid UCI cancelled the active generation"
 UCI_ttl=0
 restart
-[ ! -e "$UA2F_RECONCILE_TOKEN_FILE" ] || fail "valid restart did not cancel stale reconcile before setup"
+[ ! -e "$UARF_RECONCILE_TOKEN_FILE" ] || fail "valid restart did not cancel stale reconcile before setup"
 stop_service
-[ ! -e "$SANDBOX/loaded_ua2f_rs.nft" ] || fail "explicit stop must clean up"
+[ ! -e "$SANDBOX/loaded_uarf.nft" ] || fail "explicit stop must clean up"
 unset -f start stop
 
 # Real procd stop is asynchronous. A replacement must not start until every
@@ -411,23 +411,23 @@ unset -f start stop
 (
 	setup_sandbox "restart_async_stop"
 	start_service
-	mkdir "$UA2F_PROC_DIR/4242"
-	printf 'ua2f-core\n' > "$UA2F_PROC_DIR/4242/comm"
+	mkdir "$UARF_PROC_DIR/4242"
+	printf 'uarf-core\n' > "$UARF_PROC_DIR/4242/comm"
 	stop() {
 		stop_service
-		(sleep 0.2; rm "$UA2F_PROC_DIR/4242/comm"; rmdir "$UA2F_PROC_DIR/4242") &
+		(sleep 0.2; rm "$UARF_PROC_DIR/4242/comm"; rmdir "$UARF_PROC_DIR/4242") &
 	}
 	start() {
-		[ ! -d "$UA2F_PROC_DIR/4242" ] || fail "replacement overlaps old queue owner"
+		[ ! -d "$UARF_PROC_DIR/4242" ] || fail "replacement overlaps old queue owner"
 		start_service
 	}
 	restart
-	mkdir "$UA2F_PROC_DIR/4242"
-	printf 'ua2f-core\n' > "$UA2F_PROC_DIR/4242/comm"
+	mkdir "$UARF_PROC_DIR/4242"
+	printf 'uarf-core\n' > "$UARF_PROC_DIR/4242/comm"
 	stop() { stop_service; }
 	start() { fail "must not start while old queue owner is stuck"; }
 	if restart; then fail "restart accepted stuck queue owner"; fi
-	[ -e "$SANDBOX/loaded_ua2f_rs.nft" ] || fail "queue handover timeout removed dispatch"
+	[ -e "$SANDBOX/loaded_uarf.nft" ] || fail "queue handover timeout removed dispatch"
 	assert_contains "$(cat "$LOG_FILE")" 'refusing overlapping queue owners' "bounded handover timeout"
 )
 
@@ -439,7 +439,7 @@ for disabled_option in enabled handle_fw; do
 		stop() { stop_service; }
 		start() { start_service; }
 		restart
-		[ ! -e "$UA2F_RUNTIME_NFT" ] || fail "$disabled_option=0 restart retained managed rules"
+		[ ! -e "$UARF_RUNTIME_NFT" ] || fail "$disabled_option=0 restart retained managed rules"
 		assert_contains "$(cat "$FW4_CHAIN")" 'flow offload @ft' "disabled restart restores fw4"
 	)
 done
@@ -451,7 +451,7 @@ done
 	disable_fw4_offload() { :; }
 	nft() {
 		[ "$1" = -f ] || return 1
-		[ "$2" != "$UA2F_RUNTIME_NFT" ] || fail "nft opened shared runtime path"
+		[ "$2" != "$UARF_RUNTIME_NFT" ] || fail "nft opened shared runtime path"
 		: > "$SANDBOX/ready-$q_spec"
 		local tries=0
 		while [ ! -f "$SANDBOX/ready-10010" ] || [ ! -f "$SANDBOX/ready-20020" ]; do
@@ -470,8 +470,8 @@ done
 	assert_contains "$(cat "$SANDBOX/input-10010")" 'queue num 10010' "first input isolated"
 	assert_not_contains "$(cat "$SANDBOX/input-10010")" 'queue num 20020' "first input not replaced"
 	assert_contains "$(cat "$SANDBOX/input-20020")" 'queue num 20020' "second input isolated"
-	assert_eq "$(tail -n 1 "$UA2F_RUNTIME_NFT")" '}' "published runtime file complete"
-	assert_eq "$(find "$SANDBOX/run" -name 'ua2f-rs.nft.*' | wc -l | tr -d ' ')" 0 "no temporary ruleset residue"
+	assert_eq "$(tail -n 1 "$UARF_RUNTIME_NFT")" '}' "published runtime file complete"
+	assert_eq "$(find "$SANDBOX/run" -name 'uarf.nft.*' | wc -l | tr -d ' ')" 0 "no temporary ruleset residue"
 )
 
 setup_sandbox "reply_and_control_exemptions_without_private_bypass"
@@ -480,7 +480,7 @@ UCI_bypass_intranet=0
 UCI_ttl=64
 UCI_block_quic=1
 start_service
-RULES="$(cat "$SANDBOX/loaded_ua2f_rs.nft")"
+RULES="$(cat "$SANDBOX/loaded_uarf.nft")"
 assert_not_contains "$RULES" 'ct direction reply ip saddr' "private reply exemptions honor bypass_intranet=0"
 assert_not_contains "$RULES" 'ct direction reply ip6 saddr' "private IPv6 reply exemptions honor bypass_intranet=0"
 assert_contains "$RULES" 'queue num 10010-10013 bypass' "optional reply injection retains bypass"
@@ -495,7 +495,7 @@ MOCK_FW4_PRESENT=0
 MOCK_NFT_HW_FAIL=1
 MOCK_NFT_SW_FAIL=1
 setup_firewall 10010 10013 0 1 hardware 'eth0, eth1' br-lan 1 1 0 1
-RULES="$(cat "$SANDBOX/loaded_ua2f_rs.nft")"
+RULES="$(cat "$SANDBOX/loaded_uarf.nft")"
 assert_not_contains "$RULES" 'ct direction original ct mark 43 return' "fallback keeps TCP L3 coverage"
 assert_contains "$RULES" 'meta l4proto udp ct direction original counter queue' "fallback keeps UDP L3 coverage"
 assert_not_contains "$(printf '%s\n' "$RULES" | sed -n '/ct direction original.*queue/p')" ' bypass' "protected fallback queues fail closed"
@@ -504,14 +504,14 @@ assert_contains "$RULES" 'ct direction reply iifname { "lo", "br-lan", "singtun*
 assert_contains "$RULES" 'ct direction reply ip saddr {' "reply private IPv4 source exemption"
 assert_contains "$RULES" 'ct direction reply ip6 saddr {' "reply private IPv6 source exemption"
 setup_firewall 10010 10013 1 1 none '' br-lan
-assert_not_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" 'meta l4proto udp ct direction original counter queue' "direct call does not inherit L3 state"
+assert_not_contains "$(cat "$SANDBOX/loaded_uarf.nft")" 'meta l4proto udp ct direction original counter queue' "direct call does not inherit L3 state"
 
 setup_sandbox "discover"
-mkdir -p "$UA2F_SYSFS_NET/br-lan/brif/lan1" \
-	"$UA2F_SYSFS_NET/br-lan/brif/lan2" \
-	"$UA2F_SYSFS_NET/br-lan/brif/wlan0" \
-	"$UA2F_SYSFS_NET/br-lan/brif/docker0" \
-	"$UA2F_SYSFS_NET/pppoe-wan/lower_eth1"
+mkdir -p "$UARF_SYSFS_NET/br-lan/brif/lan1" \
+	"$UARF_SYSFS_NET/br-lan/brif/lan2" \
+	"$UARF_SYSFS_NET/br-lan/brif/wlan0" \
+	"$UARF_SYSFS_NET/br-lan/brif/docker0" \
+	"$UARF_SYSFS_NET/pppoe-wan/lower_eth1"
 DEVS="$(discover_flow_devices "br-lan")"
 assert_eq "$DEVS" "lan1, lan2, eth1" "DSA bridge slaves + PPPoE lower L2 resolution"
 
@@ -525,7 +525,7 @@ setup_sandbox "security"
 if setup_firewall "10010" "10013" "1" "1" "software" "" 'br-lan" } return; }'; then
 	fail "setup_firewall accepted hostile lan_iface"
 fi
-[ ! -e "$UA2F_RUNTIME_NFT" ] || fail "hostile lan_iface must not write RUNTIME_NFT"
+[ ! -e "$UARF_RUNTIME_NFT" ] || fail "hostile lan_iface must not write RUNTIME_NFT"
 
 if setup_firewall "10010" "10013" "1" "1" "software" 'eth0" }; drop;' "br-lan"; then
 	fail "setup_firewall accepted hostile flow_devices quote/brace injection"
@@ -554,57 +554,57 @@ UCI_queues=4
 # --- Test 4: patch_fw4_flowtable inserts BEFORE deleting fw4 handle & mode transitions ---
 setup_sandbox "fw4_lifecycle"
 setup_firewall "10010" "10013" "1" "1" "auto" "" "br-lan"
-[ -f "$UA2F_FW4_PATCHED_FLAG" ] || fail "FW4_PATCHED_FLAG must be set after auto patch"
-assert_contains "$(cat "$FW4_CHAIN")" "ua2f-rs-ft: offload inspected non-HTTP" "ua2f-rs-ft rule inserted"
+[ -f "$UARF_FW4_PATCHED_FLAG" ] || fail "FW4_PATCHED_FLAG must be set after auto patch"
+assert_contains "$(cat "$FW4_CHAIN")" "uarf-ft: offload inspected non-HTTP" "uarf-ft rule inserted"
 assert_not_contains "$(cat "$FW4_CHAIN")" "flow offload @ft" "fw4 unconditional offload removed"
-assert_not_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "flowtable ft" "ua2f_rs skips duplicate flowtable when fw4 patched"
+assert_not_contains "$(cat "$SANDBOX/loaded_uarf.nft")" "flowtable ft" "uarf skips duplicate flowtable when fw4 patched"
 
 # Verify insert happened before delete in NFT_LOG
 FIRST_INSERT_LINE="$(awk '/nft insert rule inet fw4 forward/ {print NR; exit}' "$NFT_LOG")"
 FIRST_DELETE_LINE="$(awk '/nft delete rule inet fw4 forward handle/ {print NR; exit}' "$NFT_LOG")"
 if [ -z "$FIRST_INSERT_LINE" ] || [ -z "$FIRST_DELETE_LINE" ] || [ "$FIRST_INSERT_LINE" -ge "$FIRST_DELETE_LINE" ]; then
-	fail "patch_fw4_flowtable must insert ua2f-rs-ft rules BEFORE deleting fw4 handle"
+	fail "patch_fw4_flowtable must insert uarf-ft rules BEFORE deleting fw4 handle"
 fi
 
-# Switch auto -> software via reload_fw: must clean stale ua2f-rs-ft rules and keep FW4_PATCHED_FLAG
-mkdir -p "$UA2F_SYSFS_NET/eth0"
+# Switch auto -> software via reload_fw: must clean stale uarf-ft rules and keep FW4_PATCHED_FLAG
+mkdir -p "$UARF_SYSFS_NET/eth0"
 UCI_lan_iface="eth0"
 UCI_flow_offload="software"
 MOCK_WAN_ROUTE="default via 192.0.2.1 dev eth1"
 reload_fw
-assert_not_contains "$(cat "$FW4_CHAIN")" "ua2f-rs-ft" "software mode removed stale ua2f-rs-ft rules"
-[ -f "$UA2F_FW4_PATCHED_FLAG" ] || fail "FW4_PATCHED_FLAG must stay set when switching auto -> software so stop restores fw4"
-assert_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "flowtable ft" "software mode loads ua2f_rs flowtable"
-assert_not_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "flags offload;" "software mode omits hardware flags offload"
+assert_not_contains "$(cat "$FW4_CHAIN")" "uarf-ft" "software mode removed stale uarf-ft rules"
+[ -f "$UARF_FW4_PATCHED_FLAG" ] || fail "FW4_PATCHED_FLAG must stay set when switching auto -> software so stop restores fw4"
+assert_contains "$(cat "$SANDBOX/loaded_uarf.nft")" "flowtable ft" "software mode loads uarf flowtable"
+assert_not_contains "$(cat "$SANDBOX/loaded_uarf.nft")" "flags offload;" "software mode omits hardware flags offload"
 
-# Switch software -> none via reload_fw: no flowtable in ua2f_rs, fw4 stays unpatched/disabled
+# Switch software -> none via reload_fw: no flowtable in uarf, fw4 stays unpatched/disabled
 UCI_flow_offload="none"
 reload_fw
-assert_not_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "flowtable ft" "none mode omits flowtable"
-[ -f "$UA2F_FW4_PATCHED_FLAG" ] || fail "FW4_PATCHED_FLAG preserved across reload_fw -> none"
+assert_not_contains "$(cat "$SANDBOX/loaded_uarf.nft")" "flowtable ft" "none mode omits flowtable"
+[ -f "$UARF_FW4_PATCHED_FLAG" ] || fail "FW4_PATCHED_FLAG preserved across reload_fw -> none"
 
 # stop_service -> cleanup_firewall restores fw4 via fw4 reload and clears flag
 stop_service
-[ ! -e "$UA2F_FW4_PATCHED_FLAG" ] || fail "cleanup_firewall must remove FW4_PATCHED_FLAG"
-[ ! -e "$UA2F_RUNTIME_NFT" ] || fail "cleanup_firewall must remove RUNTIME_NFT"
+[ ! -e "$UARF_FW4_PATCHED_FLAG" ] || fail "cleanup_firewall must remove FW4_PATCHED_FLAG"
+[ ! -e "$UARF_RUNTIME_NFT" ] || fail "cleanup_firewall must remove RUNTIME_NFT"
 assert_contains "$(cat "$FW4_CHAIN")" "flow offload @ft" "cleanup_firewall restored fw4 default offload rule"
 
 # Fresh start in 'none' mode when fw4 has active unconditional offload must delete fw4 offload rule
 setup_sandbox "fresh_none"
 setup_firewall "10010" "10010" "1" "1" "none" "" "br-lan"
 assert_not_contains "$(cat "$FW4_CHAIN")" "flow offload @ft" "fresh none mode removes fw4 unconditional offload"
-[ -f "$UA2F_FW4_PATCHED_FLAG" ] || fail "fresh none mode marks FW4_PATCHED_FLAG when deleting fw4 offload rule"
-assert_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "queue num 10010" "single queue emits scalar queue num"
+[ -f "$UARF_FW4_PATCHED_FLAG" ] || fail "fresh none mode marks FW4_PATCHED_FLAG when deleting fw4 offload rule"
+assert_contains "$(cat "$SANDBOX/loaded_uarf.nft")" "queue num 10010" "single queue emits scalar queue num"
 
 # --- Test 5: patch_fw4_flowtable insert failure preserves/restores fw4 offload ---
 setup_sandbox "fw4_insert_fail"
-mkdir -p "$UA2F_SYSFS_NET/eth0"
+mkdir -p "$UARF_SYSFS_NET/eth0"
 MOCK_WAN_ROUTE="default via 192.0.2.1 dev eth1"
 MOCK_NFT_INSERT_FAIL=1
 setup_firewall "10010" "10013" "1" "1" "hardware" "" "eth0"
-[ -e "$UA2F_FW4_PATCHED_FLAG" ] || fail "fallback must remember disabled fw4 rules for cleanup"
+[ -e "$UARF_FW4_PATCHED_FLAG" ] || fail "fallback must remember disabled fw4 rules for cleanup"
 assert_not_contains "$(cat "$FW4_CHAIN")" "flow offload @ft" "failed fw4 patch must disable ungated offload before fallback"
-assert_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "flags offload;" "fell back to ua2f_rs hardware flowtable"
+assert_contains "$(cat "$SANDBOX/loaded_uarf.nft")" "flags offload;" "fell back to uarf hardware flowtable"
 
 # --- Test 6: setup_firewall nft -f three-tier fallback preserves postrouting_mangle (#1) ---
 setup_sandbox "nft_fallback"
@@ -612,8 +612,8 @@ MOCK_FW4_PRESENT=0
 MOCK_NFT_HW_FAIL=1
 MOCK_NFT_SW_FAIL=1
 setup_firewall "10010" "10013" "1" "1" "hardware" "eth0, eth1" "br-lan"
-assert_not_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "flowtable ft" "stripped broken flowtable after hw+sw failure"
-assert_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "chain postrouting_mangle" "retained postrouting_mangle NFQUEUE chain"
+assert_not_contains "$(cat "$SANDBOX/loaded_uarf.nft")" "flowtable ft" "stripped broken flowtable after hw+sw failure"
+assert_contains "$(cat "$SANDBOX/loaded_uarf.nft")" "chain postrouting_mangle" "retained postrouting_mangle NFQUEUE chain"
 assert_contains "$(cat "$LOG_FILE")" "falling back to NFQUEUE-only ruleset" "logged flowtable fallback warning"
 
 # Complete nft failure returns non-zero and aborts start_service
@@ -628,9 +628,9 @@ if service_started; then
 	fail "rc.common service_started hook swallowed firewall setup failure"
 fi
 [ ! -s "$PROCD_CMD_FILE" ] || fail "procd instance must not start when setup_firewall fails"
-assert_contains "$(cat "$LOG_FILE")" "failed to load ua2f_rs nftables ruleset" "logged fatal nft error"
+assert_contains "$(cat "$LOG_FILE")" "failed to load uarf nftables ruleset" "logged fatal nft error"
 
-# --- Test 7: 95-ua2f-rs.hotplug behavior ---
+# --- Test 7: 95-uarf.hotplug behavior ---
 HOTPLUG_MOCK="$TMP_ROOT/mock_init.sh"
 HOTPLUG_LOG="$TMP_ROOT/hotplug.log"
 : > "$HOTPLUG_LOG"
@@ -641,10 +641,10 @@ exit 0
 EOF
 chmod 0755 "$HOTPLUG_MOCK"
 
-ACTION="ifdown" UA2F_INIT_SCRIPT="$HOTPLUG_MOCK" sh "$HOTPLUG_FILE"
+ACTION="ifdown" UARF_INIT_SCRIPT="$HOTPLUG_MOCK" sh "$HOTPLUG_FILE"
 assert_eq "$(wc -l < "$HOTPLUG_LOG" | tr -d ' ')" "0" "ifdown ignored by hotplug"
 
-ACTION="ifup" UA2F_INIT_SCRIPT="$HOTPLUG_MOCK" sh "$HOTPLUG_FILE"
+ACTION="ifup" UARF_INIT_SCRIPT="$HOTPLUG_MOCK" sh "$HOTPLUG_FILE"
 assert_contains "$(cat "$HOTPLUG_LOG")" "reload_fw" "ifup triggers reload_fw when running"
 
 # --- Test 8: L3/L4 & Desync UCI validation, nftables rules, and flow_offload auto-downgrade ---
@@ -662,20 +662,20 @@ UCI_desync_inject_ttl=3
 UCI_desync_ports="80,443"
 UCI_flow_offload="auto"
 start_service
-RUNTIME_NFT_CONTENT="$(cat "$SANDBOX/loaded_ua2f_rs.nft")"
-assert_not_contains "$(cat "$FW4_CHAIN")" "ua2f-rs-ft" "ttl/ipid_zero auto-downgrades flow_offload to none"
+RUNTIME_NFT_CONTENT="$(cat "$SANDBOX/loaded_uarf.nft")"
+assert_not_contains "$(cat "$FW4_CHAIN")" "uarf-ft" "ttl/ipid_zero auto-downgrades flow_offload to none"
 assert_contains "$RUNTIME_NFT_CONTENT" "meta mark 0x200cf meta mark set 0 counter return" "clears desync inject skb mark"
 assert_contains "$RUNTIME_NFT_CONTENT" "udp dport 443 counter drop" "emits QUIC UDP/443 drop rule"
 assert_contains "$RUNTIME_NFT_CONTENT" 'oifname "br-lan" fib saddr type != local fib daddr type != local meta l4proto tcp ct direction reply tcp flags & (syn | ack) == (syn | ack) tcp sport != 22 counter queue num 10010-10013' "emits constrained reply-direction SYN-ACK queue rule for desync_inject"
 assert_not_contains "$RUNTIME_NFT_CONTENT" "tcp sport != { 22, 443 }" "explicit desync_ports 443 keeps reply SYN-ACK rule focused on non-SSH traffic"
-REPLY_SYNACK_LINE="$(awk '/ct direction reply tcp flags/ {print NR; exit}' "$SANDBOX/loaded_ua2f_rs.nft")"
-OIFNAME_LINE="$(awk '/oifname \{/ {print NR; exit}' "$SANDBOX/loaded_ua2f_rs.nft")"
-INTRANET_LINE="$(awk '/ip6 daddr \{ ::1\/128/ {print NR; exit}' "$SANDBOX/loaded_ua2f_rs.nft")"
-ORIG_QUEUE_LINE="$(awk '/ct direction original counter queue num/ {print NR; exit}' "$SANDBOX/loaded_ua2f_rs.nft")"
+REPLY_SYNACK_LINE="$(awk '/ct direction reply tcp flags/ {print NR; exit}' "$SANDBOX/loaded_uarf.nft")"
+OIFNAME_LINE="$(awk '/oifname \{/ {print NR; exit}' "$SANDBOX/loaded_uarf.nft")"
+INTRANET_LINE="$(awk '/ip6 daddr \{ ::1\/128/ {print NR; exit}' "$SANDBOX/loaded_uarf.nft")"
+ORIG_QUEUE_LINE="$(awk '/ct direction original counter queue num/ {print NR; exit}' "$SANDBOX/loaded_uarf.nft")"
 if [ -z "$REPLY_SYNACK_LINE" ] || [ -z "$OIFNAME_LINE" ] || [ "$REPLY_SYNACK_LINE" -ge "$OIFNAME_LINE" ] || [ "$REPLY_SYNACK_LINE" -ge "$ORIG_QUEUE_LINE" ]; then
 	fail "reply-direction SYN-ACK queue rule must precede oifname and original-direction queue rules"
 fi
-BLOCK_QUIC_LINE="$(awk '/meta l4proto udp udp dport 443 counter drop/ {print NR; exit}' "$SANDBOX/loaded_ua2f_rs.nft")"
+BLOCK_QUIC_LINE="$(awk '/meta l4proto udp udp dport 443 counter drop/ {print NR; exit}' "$SANDBOX/loaded_uarf.nft")"
 if [ -z "$BLOCK_QUIC_LINE" ] || [ -z "$OIFNAME_LINE" ] || [ -z "$INTRANET_LINE" ] || [ -z "$ORIG_QUEUE_LINE" ] || [ "$BLOCK_QUIC_LINE" -le "$OIFNAME_LINE" ] || [ "$BLOCK_QUIC_LINE" -le "$INTRANET_LINE" ] || [ "$BLOCK_QUIC_LINE" -ge "$ORIG_QUEUE_LINE" ]; then
 	fail "block_quic UDP/443 drop must follow oifname/bypass_intranet and precede the original-direction queue"
 fi
@@ -688,29 +688,29 @@ setup_sandbox "desync_off_isolation"
 UCI_block_quic=1
 UCI_desync_inject=0
 start_service
-assert_not_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "ct direction reply" "desync_inject=0 omits reply-direction SYN-ACK rule"
+assert_not_contains "$(cat "$SANDBOX/loaded_uarf.nft")" "ct direction reply" "desync_inject=0 omits reply-direction SYN-ACK rule"
 setup_firewall "10010" "10013" "1" "1" "none" "" "br-lan"
-assert_not_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "udp dport 443" "direct setup_firewall does not inherit stale block_quic"
+assert_not_contains "$(cat "$SANDBOX/loaded_uarf.nft")" "udp dport 443" "direct setup_firewall does not inherit stale block_quic"
 
 # --- Test 10: bypass_443 suppression matrix (#8) ---
 # 10a: desync_reorder=1 + empty desync_ports (all ports) suppresses bypass_443
 setup_sandbox "bypass443_all_ports"
-printf '\177ELF' > "$UA2F_EBPF_OBJ"
+printf '\177ELF' > "$UARF_EBPF_OBJ"
 UCI_desync_reorder=1
 UCI_desync_ports=""
 UCI_bypass_443=1
 start_service
-assert_not_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "tcp dport 443 return" "empty desync_ports includes 443 and suppresses bypass_443"
+assert_not_contains "$(cat "$SANDBOX/loaded_uarf.nft")" "tcp dport 443 return" "empty desync_ports includes 443 and suppresses bypass_443"
 
 # 10b: desync_reorder=1 + desync_ports='80' (no 443) with eBPF active keeps bypass_443
 setup_sandbox "bypass443_port80_only"
-printf '\177ELF' > "$UA2F_EBPF_OBJ"
-MOCK_TC_FILTER_OUTPUT='filter protocol all pref 49152 bpf chain 0 handle 0x1 ua2f_tc_fastpath:[42] direct-action id 42 tag 00 jited'
+printf '\177ELF' > "$UARF_EBPF_OBJ"
+MOCK_TC_FILTER_OUTPUT='filter protocol all pref 49152 bpf chain 0 handle 0x1 uarf_tc_fastpath:[42] direct-action id 42 tag 00 jited'
 UCI_desync_reorder=1
 UCI_desync_ports="80"
 UCI_bypass_443=1
 start_service
-assert_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "tcp dport 443 return" "desync_ports='80' keeps bypass_443"
+assert_contains "$(cat "$SANDBOX/loaded_uarf.nft")" "tcp dport 443 return" "desync_ports='80' keeps bypass_443"
 assert_contains "$(cat "$FW4_CHAIN")" "offload HTTPS" "desync_ports='80' keeps fw4 443 offload"
 
 # 10c: ebpf_enabled=0 + tcp_ts_clear=1 suppresses bypass_443
@@ -719,17 +719,17 @@ UCI_ebpf_enabled=0
 UCI_tcp_ts_clear=1
 UCI_bypass_443=1
 start_service
-assert_not_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "tcp dport 443 return" "non-eBPF L3/L4 suppresses bypass_443"
+assert_not_contains "$(cat "$SANDBOX/loaded_uarf.nft")" "tcp dport 443 return" "non-eBPF L3/L4 suppresses bypass_443"
 assert_not_contains "$(cat "$FW4_CHAIN")" "offload HTTPS" "non-eBPF L3/L4 suppresses fw4 443 offload"
 
 # Timestamp walking is now owned by NFQUEUE even when TC is attached.
 setup_sandbox "bypass443_active_ebpf_timestamp"
-printf '\177ELF' > "$UA2F_EBPF_OBJ"
-MOCK_TC_FILTER_OUTPUT='filter protocol all pref 49152 bpf chain 0 handle 0x1 ua2f_tc_fastpath:[42] direct-action id 42 tag 00 jited'
+printf '\177ELF' > "$UARF_EBPF_OBJ"
+MOCK_TC_FILTER_OUTPUT='filter protocol all pref 49152 bpf chain 0 handle 0x1 uarf_tc_fastpath:[42] direct-action id 42 tag 00 jited'
 UCI_tcp_ts_clear=1
 UCI_bypass_443=1
 start_service
-assert_not_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "tcp dport 443 return" "TC attached still queues HTTPS SYN timestamp parsing"
+assert_not_contains "$(cat "$SANDBOX/loaded_uarf.nft")" "tcp dport 443 return" "TC attached still queues HTTPS SYN timestamp parsing"
 assert_not_contains "$(cat "$FW4_CHAIN")" "offload HTTPS" "timestamp parsing prevents uninspected HTTPS offload"
 
 # 10d: ebpf_enabled=1 without eBPF ELF binary + tcp_win=65535 suppresses bypass_443
@@ -738,45 +738,45 @@ UCI_ebpf_enabled=1
 UCI_tcp_win=65535
 UCI_bypass_443=1
 start_service
-assert_not_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "tcp dport 443 return" "missing eBPF binary with tcp_win suppresses bypass_443"
+assert_not_contains "$(cat "$SANDBOX/loaded_uarf.nft")" "tcp dport 443 return" "missing eBPF binary with tcp_win suppresses bypass_443"
 
 # 10e: attached TC must not remove the crash-safe HTTPS L3 fallback.
 setup_sandbox "bypass443_ebpf_ttl"
-printf '\177ELF' > "$UA2F_EBPF_OBJ"
-MOCK_TC_FILTER_OUTPUT='filter protocol all pref 49152 bpf chain 0 handle 0x1 ua2f_tc_fastpath:[42] direct-action id 42 tag 00 jited'
+printf '\177ELF' > "$UARF_EBPF_OBJ"
+MOCK_TC_FILTER_OUTPUT='filter protocol all pref 49152 bpf chain 0 handle 0x1 uarf_tc_fastpath:[42] direct-action id 42 tag 00 jited'
 UCI_ebpf_enabled=1
 UCI_ttl=64
 UCI_bypass_443=1
 start_service
-assert_not_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "tcp dport 443 return" "active eBPF with ttl=64 retains HTTPS fallback"
+assert_not_contains "$(cat "$SANDBOX/loaded_uarf.nft")" "tcp dport 443 return" "active eBPF with ttl=64 retains HTTPS fallback"
 reload_fw
-assert_not_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "tcp dport 443 return" "reload with attached TC retains HTTPS fallback"
-[ ! -e "$UA2F_RECONCILE_TOKEN_FILE" ] || fail "start must not launch asynchronous bypass restoration"
+assert_not_contains "$(cat "$SANDBOX/loaded_uarf.nft")" "tcp dport 443 return" "reload with attached TC retains HTTPS fallback"
+[ ! -e "$UARF_RECONCILE_TOKEN_FILE" ] || fail "start must not launch asynchronous bypass restoration"
 MOCK_TC_FILTER_OUTPUT=""
-assert_not_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "tcp dport 443 return" "TC loss without init cannot expose HTTPS"
-assert_contains "$(cat "$PROCD_CMD_FILE")" "--ebpf $UA2F_EBPF_OBJ" "non-empty eBPF object is passed as --ebpf"
+assert_not_contains "$(cat "$SANDBOX/loaded_uarf.nft")" "tcp dport 443 return" "TC loss without init cannot expose HTTPS"
+assert_contains "$(cat "$PROCD_CMD_FILE")" "--ebpf $UARF_EBPF_OBJ" "non-empty eBPF object is passed as --ebpf"
 assert_contains "$(cat "$PROCD_CMD_FILE")" "--ebpf-dir ingress" "non-empty ingress eBPF object is passed to procd"
 
 # 10f: an empty eBPF object is not a valid ELF and must suppress bypass_443 under ttl=64
 setup_sandbox "bypass443_empty_ebpf_obj"
-touch "$UA2F_EBPF_OBJ"
+touch "$UARF_EBPF_OBJ"
 UCI_ebpf_enabled=1
 UCI_ttl=64
 UCI_bypass_443=1
 start_service
-assert_not_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "tcp dport 443 return" "empty eBPF object with ttl=64 suppresses bypass_443"
-assert_not_contains "$(cat "$PROCD_CMD_FILE")" "--ebpf" "empty eBPF object must not be passed to ua2f-core"
+assert_not_contains "$(cat "$SANDBOX/loaded_uarf.nft")" "tcp dport 443 return" "empty eBPF object with ttl=64 suppresses bypass_443"
+assert_not_contains "$(cat "$PROCD_CMD_FILE")" "--ebpf" "empty eBPF object must not be passed to uarf-core"
 
 # 10g: egress attachment cannot handle ingress TTL, so ttl=64 must suppress bypass_443
 setup_sandbox "bypass443_ebpf_egress"
-printf '\177ELF' > "$UA2F_EBPF_OBJ"
-MOCK_TC_FILTER_OUTPUT='filter protocol all pref 49152 bpf chain 0 handle 0x1 ua2f_tc_fastpath:[42] direct-action id 42 tag 00 jited'
+printf '\177ELF' > "$UARF_EBPF_OBJ"
+MOCK_TC_FILTER_OUTPUT='filter protocol all pref 49152 bpf chain 0 handle 0x1 uarf_tc_fastpath:[42] direct-action id 42 tag 00 jited'
 UCI_ebpf_enabled=1
 UCI_ebpf_dir=egress
 UCI_ttl=64
 UCI_bypass_443=1
 start_service
-assert_not_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "tcp dport 443 return" "egress eBPF with ttl=64 suppresses bypass_443 even when a TC program is attached"
+assert_not_contains "$(cat "$SANDBOX/loaded_uarf.nft")" "tcp dport 443 return" "egress eBPF with ttl=64 suppresses bypass_443 even when a TC program is attached"
 assert_contains "$(cat "$PROCD_CMD_FILE")" "--ebpf-dir egress" "procd still passes the configured eBPF direction"
 
 # 10h: bypass_443=1 without explicit 443 in desync_ports excludes reply SYN-ACKs on 443
@@ -785,7 +785,7 @@ UCI_desync_inject=1
 UCI_desync_ports="80"
 UCI_bypass_443=1
 start_service
-INJECT_NFT_CONTENT="$(cat "$SANDBOX/loaded_ua2f_rs.nft")"
+INJECT_NFT_CONTENT="$(cat "$SANDBOX/loaded_uarf.nft")"
 assert_contains "$INJECT_NFT_CONTENT" 'oifname "br-lan" fib saddr type != local fib daddr type != local meta l4proto tcp ct direction reply tcp flags & (syn | ack) == (syn | ack) tcp sport != { 22, 443 } counter queue num 10010-10013' "reply SYN-ACK injector excludes 443 when bypass_443 is requested"
 assert_contains "$INJECT_NFT_CONTENT" "tcp dport 443 return" "normal original-direction 443 traffic remains bypassed"
 
@@ -794,7 +794,7 @@ setup_sandbox "desync_inject_default_skip443"
 UCI_desync_inject=1
 UCI_bypass_443=1
 start_service
-DEFAULT_INJECT_NFT_CONTENT="$(cat "$SANDBOX/loaded_ua2f_rs.nft")"
+DEFAULT_INJECT_NFT_CONTENT="$(cat "$SANDBOX/loaded_uarf.nft")"
 assert_contains "$DEFAULT_INJECT_NFT_CONTENT" 'oifname "br-lan" fib saddr type != local fib daddr type != local meta l4proto tcp ct direction reply tcp flags & (syn | ack) == (syn | ack) tcp sport != { 22, 443 } counter queue num 10010-10013' "default desync_ports excludes 443 from reply SYN-ACK injector when bypass_443=1"
 assert_contains "$DEFAULT_INJECT_NFT_CONTENT" "tcp dport 443 return" "default desync_ports keeps original-direction 443 bypass"
 
@@ -803,52 +803,52 @@ setup_sandbox "desync_inject_bypass443_off"
 UCI_desync_inject=1
 UCI_bypass_443=0
 start_service
-NO443_BYPASS_NFT_CONTENT="$(cat "$SANDBOX/loaded_ua2f_rs.nft")"
+NO443_BYPASS_NFT_CONTENT="$(cat "$SANDBOX/loaded_uarf.nft")"
 assert_contains "$NO443_BYPASS_NFT_CONTENT" 'oifname "br-lan" fib saddr type != local fib daddr type != local meta l4proto tcp ct direction reply tcp flags & (syn | ack) == (syn | ack) tcp sport != 22 counter queue num 10010-10013' "reply SYN-ACK injector only excludes SSH when bypass_443=0"
 assert_not_contains "$NO443_BYPASS_NFT_CONTENT" "tcp sport != { 22, 443 }" "bypass_443=0 does not suppress reply SYN-ACKs on 443"
 assert_not_contains "$NO443_BYPASS_NFT_CONTENT" "tcp dport 443 return" "bypass_443=0 leaves 443 in the injector path"
 
 # 10k: ebpf_enabled=0 with a non-empty ELF object still suppresses bypass_443 and skips --ebpf
 setup_sandbox "bypass443_ebpf_disabled"
-printf '\177ELF' > "$UA2F_EBPF_OBJ"
+printf '\177ELF' > "$UARF_EBPF_OBJ"
 UCI_ebpf_enabled=0
 UCI_ttl=64
 UCI_bypass_443=1
 start_service
-assert_not_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "tcp dport 443 return" "disabled eBPF with ttl=64 suppresses bypass_443"
+assert_not_contains "$(cat "$SANDBOX/loaded_uarf.nft")" "tcp dport 443 return" "disabled eBPF with ttl=64 suppresses bypass_443"
 assert_not_contains "$(cat "$PROCD_CMD_FILE")" "--ebpf" "disabled eBPF does not pass --ebpf even when the object exists"
 
 # 10l: static ELF exists but the TC program is NOT attached (verifier rejection /
 # old kernel / attach failure -> NFQUEUE fallback). An unrelated bridger_input
-# filter must not be mistaken for ua2f: fail closed and force bypass_443=0.
+# filter must not be mistaken for uarf: fail closed and force bypass_443=0.
 setup_sandbox "bypass443_tc_not_attached"
-printf '\177ELF' > "$UA2F_EBPF_OBJ"
+printf '\177ELF' > "$UARF_EBPF_OBJ"
 UCI_ebpf_enabled=1
 UCI_ebpf_dir=ingress
 UCI_ttl=64
 UCI_bypass_443=1
 MOCK_TC_FILTER_OUTPUT='filter protocol all pref 49152 bpf chain 0 handle 0x1 bridger_input:[7] direct-action not_in_hw id 7 tag 00 jited'
 start_service
-assert_not_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "tcp dport 443 return" "unattached ua2f TC (bridger_input only) must force bypass_443=0"
-assert_not_contains "$(cat "$FW4_CHAIN")" "offload HTTPS" "unattached ua2f TC must not leave an fw4 443 offload rule"
-[ ! -e "$UA2F_RECONCILE_TOKEN_FILE" ] || fail "unattached TC must not launch bypass restoration"
+assert_not_contains "$(cat "$SANDBOX/loaded_uarf.nft")" "tcp dport 443 return" "unattached uarf TC (bridger_input only) must force bypass_443=0"
+assert_not_contains "$(cat "$FW4_CHAIN")" "offload HTTPS" "unattached uarf TC must not leave an fw4 443 offload rule"
+[ ! -e "$UARF_RECONCILE_TOKEN_FILE" ] || fail "unattached TC must not launch bypass restoration"
 
 # 10m: actual TC attachment also retains HTTPS fallback.
 setup_sandbox "bypass443_tc_attached"
-printf '\177ELF' > "$UA2F_EBPF_OBJ"
+printf '\177ELF' > "$UARF_EBPF_OBJ"
 UCI_ebpf_enabled=1
 UCI_ebpf_dir=ingress
 UCI_ttl=64
 UCI_bypass_443=1
-MOCK_TC_FILTER_OUTPUT='filter protocol all pref 49152 bpf chain 0 handle 0x1 ua2f_tc_fastpath:[42] direct-action not_in_hw id 42 tag 00 jited'
+MOCK_TC_FILTER_OUTPUT='filter protocol all pref 49152 bpf chain 0 handle 0x1 uarf_tc_fastpath:[42] direct-action not_in_hw id 42 tag 00 jited'
 start_service
-assert_not_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "tcp dport 443 return" "attached ua2f TC retains HTTPS fallback"
+assert_not_contains "$(cat "$SANDBOX/loaded_uarf.nft")" "tcp dport 443 return" "attached uarf TC retains HTTPS fallback"
 assert_not_contains "$(cat "$LOG_FILE")" "not attached on 'br-lan'" "attached TC does not log a reconcile warning"
 
 # 10n: pure UA mode (has_l3_l4=0) keeps the default bypass_443=1 performance path
-# even when no ua2f TC program is attached.
+# even when no uarf TC program is attached.
 setup_sandbox "bypass443_pure_ua_no_tc"
-printf '\177ELF' > "$UA2F_EBPF_OBJ"
+printf '\177ELF' > "$UARF_EBPF_OBJ"
 UCI_ebpf_enabled=1
 UCI_ttl=0
 UCI_ipid_zero=0
@@ -857,54 +857,54 @@ UCI_tcp_win=0
 UCI_bypass_443=1
 MOCK_TC_FILTER_OUTPUT='filter protocol all pref 49152 bpf chain 0 handle 0x1 bridger_input:[7] direct-action id 7 jited'
 start_service
-assert_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "tcp dport 443 return" "pure UA mode keeps bypass_443=1 without a TC program"
+assert_contains "$(cat "$SANDBOX/loaded_uarf.nft")" "tcp dport 443 return" "pure UA mode keeps bypass_443=1 without a TC program"
 assert_contains "$(cat "$FW4_CHAIN")" "offload HTTPS" "pure UA mode keeps fw4 HTTPS offload"
 
 # 10o: even a manually invoked legacy reconciliation cannot restore bypass.
 setup_sandbox "reconcile_restores_bypass443"
-printf '\177ELF' > "$UA2F_EBPF_OBJ"
+printf '\177ELF' > "$UARF_EBPF_OBJ"
 UCI_ttl=64
 UCI_bypass_443=1
 MOCK_TC_FILTER_OUTPUT='filter protocol all pref 49152 bpf chain 0 handle 0x1 bridger_input:[7] direct-action id 7 jited'
 start_service
-assert_not_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "tcp dport 443 return" "initial start without TC keeps bypass_443=0"
+assert_not_contains "$(cat "$SANDBOX/loaded_uarf.nft")" "tcp dport 443 return" "initial start without TC keeps bypass_443=0"
 assert_not_contains "$(cat "$FW4_CHAIN")" "offload HTTPS" "initial start without TC keeps fw4 HTTPS off NFQUEUE bypass"
-MOCK_TC_FILTER_OUTPUT='filter protocol all pref 49152 bpf chain 0 handle 0x1 ua2f_tc_fastpath:[42] direct-action id 42 jited'
+MOCK_TC_FILTER_OUTPUT='filter protocol all pref 49152 bpf chain 0 handle 0x1 uarf_tc_fastpath:[42] direct-action id 42 jited'
 reconcile_ebpf_firewall "br-lan"
-assert_not_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "tcp dport 443 return" "reconcile after attach retains HTTPS fallback"
+assert_not_contains "$(cat "$SANDBOX/loaded_uarf.nft")" "tcp dport 443 return" "reconcile after attach retains HTTPS fallback"
 assert_contains "$(cat "$LOG_FILE")" "refreshing protected firewall" "logged safe TC attach reconciliation"
 
 # 10p: stop_service must kill a pending reconcile child and invalidate its
 # generation before cleanup, so a late sleep cannot resurrect the firewall.
 setup_sandbox "reconcile_stop_race"
-printf '\177ELF' > "$UA2F_EBPF_OBJ"
+printf '\177ELF' > "$UARF_EBPF_OBJ"
 UCI_ttl=64
 UCI_bypass_443=1
 MOCK_TC_FILTER_OUTPUT='filter protocol all pref 49152 bpf chain 0 handle 0x1 bridger_input:[7] direct-action id 7 jited'
-UA2F_RECONCILE_SYNC=0
-UA2F_RECONCILE_DELAY=30
+UARF_RECONCILE_SYNC=0
+UARF_RECONCILE_DELAY=30
 start_service
 # Simulate a pending child left by the previous plugin version on upgrade.
-printf '%s\n' legacy-generation > "$UA2F_RECONCILE_TOKEN_FILE"
+printf '%s\n' legacy-generation > "$UARF_RECONCILE_TOKEN_FILE"
 ( reconcile_background_child br-lan legacy-generation ) </dev/null >/dev/null 2>&1 &
 WAIT_LOOPS=0
-while [ ! -s "$UA2F_RECONCILE_PID_FILE" ] && [ "$WAIT_LOOPS" -lt 50 ]; do
+while [ ! -s "$UARF_RECONCILE_PID_FILE" ] && [ "$WAIT_LOOPS" -lt 50 ]; do
 	WAIT_LOOPS=$((WAIT_LOOPS + 1))
 	sleep 0.1 2>/dev/null || sleep 1
 done
-[ -s "$UA2F_RECONCILE_PID_FILE" ] || fail "background reconcile must record its pid"
-RECONCILE_PID="$(cat "$UA2F_RECONCILE_PID_FILE")"
+[ -s "$UARF_RECONCILE_PID_FILE" ] || fail "background reconcile must record its pid"
+RECONCILE_PID="$(cat "$UARF_RECONCILE_PID_FILE")"
 kill -0 "$RECONCILE_PID" 2>/dev/null || fail "background reconcile child must be running"
 # If the child survived stop it would see the attached TC and reload the fw.
-MOCK_TC_FILTER_OUTPUT='filter protocol all pref 49152 bpf chain 0 handle 0x1 ua2f_tc_fastpath:[42] direct-action id 42 jited'
+MOCK_TC_FILTER_OUTPUT='filter protocol all pref 49152 bpf chain 0 handle 0x1 uarf_tc_fastpath:[42] direct-action id 42 jited'
 stop_service
 wait "$RECONCILE_PID" 2>/dev/null || true
 if kill -0 "$RECONCILE_PID" 2>/dev/null; then
 	fail "stop_service must kill the pending reconcile child"
 fi
-[ ! -e "$UA2F_RECONCILE_PID_FILE" ] || fail "stop_service must remove the reconcile pid file"
-[ ! -e "$UA2F_RECONCILE_TOKEN_FILE" ] || fail "stop_service must invalidate the reconcile generation token"
-[ ! -e "$UA2F_RUNTIME_NFT" ] || fail "a stopped reconcile child must not reload the firewall"
+[ ! -e "$UARF_RECONCILE_PID_FILE" ] || fail "stop_service must remove the reconcile pid file"
+[ ! -e "$UARF_RECONCILE_TOKEN_FILE" ] || fail "stop_service must invalidate the reconcile generation token"
+[ ! -e "$UARF_RUNTIME_NFT" ] || fail "a stopped reconcile child must not reload the firewall"
 assert_not_contains "$(cat "$LOG_FILE")" "restoring bypass_443" "killed reconcile child must not log a firewall restore"
 
 # --- Test 11: patch_fw4_flowtable removes every matching unconditional fw4 offload handle ---
@@ -914,7 +914,7 @@ printf 'tcp dport 443 flow offload @ft # handle 12\n' >> "$FW4_CHAIN"
 echo "13" > "$FW4_NEXT_HANDLE_FILE"
 setup_firewall "10010" "10013" "1" "1" "auto" "" "br-lan"
 assert_not_contains "$(cat "$FW4_CHAIN")" "flow offload @ft" "removed every unconditional fw4 offload handle"
-assert_contains "$(cat "$FW4_CHAIN")" "ua2f-rs-ft: offload inspected non-HTTP" "kept ua2f-rs connmark-gated offload rule after bulk cleanup"
+assert_contains "$(cat "$FW4_CHAIN")" "uarf-ft: offload inspected non-HTTP" "kept uarf connmark-gated offload rule after bulk cleanup"
 assert_eq "$(grep -c 'nft delete rule inet fw4 forward handle' "$NFT_LOG")" "3" "deleted all three fw4 offload handles"
 
 # --- Test 12: fw4 offload deletion failure rolls back instead of silently succeeding ---
@@ -923,10 +923,10 @@ MOCK_NFT_DELETE_FAIL=1
 if setup_firewall "10010" "10013" "1" "1" "auto" "" "br-lan"; then
 	fail "fw4 deletion failure must abort unsafe fallback"
 fi
-[ -e "$UA2F_FW4_PATCHED_FLAG" ] || fail "failed disable must retain cleanup flag"
-assert_not_contains "$(cat "$FW4_CHAIN")" "ua2f-rs-ft" "fw4 deletion failure rolled back inserted ua2f-rs rules"
+[ -e "$UARF_FW4_PATCHED_FLAG" ] || fail "failed disable must retain cleanup flag"
+assert_not_contains "$(cat "$FW4_CHAIN")" "uarf-ft" "fw4 deletion failure rolled back inserted uarf rules"
 assert_contains "$(cat "$FW4_CHAIN")" "flow offload @ft" "fw4 deletion failure restored fw4 default offload"
-[ ! -e "$SANDBOX/loaded_ua2f_rs.nft" ] || fail "must not install fallback with ungated fw4 rule"
+[ ! -e "$SANDBOX/loaded_uarf.nft" ] || fail "must not install fallback with ungated fw4 rule"
 assert_contains "$(cat "$LOG_FILE")" "failed to delete fw4 default flow offload rule" "logged fw4 offload deletion failure"
 
 # Multiple unconditional fw4 offload handles must also roll back safely when deletion fails
@@ -938,10 +938,10 @@ MOCK_NFT_DELETE_FAIL=1
 if setup_firewall "10010" "10013" "1" "1" "auto" "" "br-lan"; then
 	fail "multi-handle deletion failure must abort unsafe fallback"
 fi
-[ -e "$UA2F_FW4_PATCHED_FLAG" ] || fail "failed disable must retain cleanup flag"
-assert_not_contains "$(cat "$FW4_CHAIN")" "ua2f-rs-ft" "multi-handle deletion failure rolled back inserted ua2f-rs rules"
+[ -e "$UARF_FW4_PATCHED_FLAG" ] || fail "failed disable must retain cleanup flag"
+assert_not_contains "$(cat "$FW4_CHAIN")" "uarf-ft" "multi-handle deletion failure rolled back inserted uarf rules"
 assert_contains "$(cat "$FW4_CHAIN")" "flow offload @ft" "multi-handle deletion failure restored fw4 default offload"
-[ ! -e "$SANDBOX/loaded_ua2f_rs.nft" ] || fail "must not install unsafe multi-handle fallback"
+[ ! -e "$SANDBOX/loaded_uarf.nft" ] || fail "must not install unsafe multi-handle fallback"
 assert_contains "$(cat "$LOG_FILE")" "failed to delete fw4 default flow offload rule" "logged multi-handle fw4 offload deletion failure"
 assert_contains "$(cat "$NFT_LOG")" "nft delete rule inet fw4 forward handle 10" "attempted deleting the first fw4 offload handle before rollback"
 
@@ -965,8 +965,8 @@ setup_sandbox "block_quic_own_chain"
 UCI_block_quic=1
 UCI_flow_offload="software"
 start_service
-assert_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "meta l4proto udp udp dport != 443 ct state established flow add @ft counter" "own chain forward UDP offload excludes QUIC when block_quic=1"
-assert_not_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "meta l4proto udp ct state established flow add @ft counter" "own chain forward does not offload QUIC"
+assert_contains "$(cat "$SANDBOX/loaded_uarf.nft")" "meta l4proto udp udp dport != 443 ct state established flow add @ft counter" "own chain forward UDP offload excludes QUIC when block_quic=1"
+assert_not_contains "$(cat "$SANDBOX/loaded_uarf.nft")" "meta l4proto udp ct state established flow add @ft counter" "own chain forward does not offload QUIC"
 
 # --- Test 14: Shared UCI validation & desync_ports allowlist (#6, #9) ---
 setup_sandbox "uci_validation"
@@ -1071,15 +1071,15 @@ assert_not_contains "$(cat "$PROCD_CMD_FILE")" "--desync-ports 80,443,80" "dedup
 UCI_bypass_intranet=0
 start_service
 assert_contains "$(cat "$PROCD_CMD_FILE")" "--no-bypass-intranet" "procd passes --no-bypass-intranet when bypass_intranet=0"
-assert_not_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "ip daddr { 10.0.0.0/8" "bypass_intranet=0 omits intranet return rules"
-assert_not_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "ip6 daddr { ::1/128" "bypass_intranet=0 omits IPv6 intranet return rules"
+assert_not_contains "$(cat "$SANDBOX/loaded_uarf.nft")" "ip daddr { 10.0.0.0/8" "bypass_intranet=0 omits intranet return rules"
+assert_not_contains "$(cat "$SANDBOX/loaded_uarf.nft")" "ip6 daddr { ::1/128" "bypass_intranet=0 omits IPv6 intranet return rules"
 
 setup_sandbox "bypass_intranet_on"
 UCI_bypass_intranet=1
 start_service
 assert_not_contains "$(cat "$PROCD_CMD_FILE")" "--no-bypass-intranet" "bypass_intranet=1 does not pass --no-bypass-intranet"
-assert_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "ip daddr { 10.0.0.0/8" "bypass_intranet=1 emits IPv4 intranet return rules"
-assert_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "ip6 daddr { ::1/128" "bypass_intranet=1 emits IPv6 intranet return rules"
+assert_contains "$(cat "$SANDBOX/loaded_uarf.nft")" "ip daddr { 10.0.0.0/8" "bypass_intranet=1 emits IPv4 intranet return rules"
+assert_contains "$(cat "$SANDBOX/loaded_uarf.nft")" "ip6 daddr { ::1/128" "bypass_intranet=1 emits IPv6 intranet return rules"
 
 # --- Test 15: is_uint canonical form & oversized integer rejection matrix ---
 setup_sandbox "uint_boundaries"
@@ -1160,93 +1160,93 @@ assert_contains "$(cat "$LOG_FILE")" "invalid desync_inject_ttl" "logged invalid
 
 # --- Test 17: TCX BPF links (Linux 6.6+ / Aya 0.13) are detected via fdinfo ---
 # TCX links never appear in `tc filter show`; tc output stays empty throughout.
-# The only evidence is ua2f-core's held BPF link fdinfo.
-unset UA2F_RECONCILE_TRIES
+# The only evidence is uarf-core's held BPF link fdinfo.
+unset UARF_RECONCILE_TRIES
 assert_eq "$(reconcile_max_tries)" "25" "default eBPF reconcile polling window is 25 tries"
-UA2F_RECONCILE_TRIES=2
-assert_eq "$(reconcile_max_tries)" "2" "UA2F_RECONCILE_TRIES overrides the polling window"
-unset UA2F_RECONCILE_TRIES
+UARF_RECONCILE_TRIES=2
+assert_eq "$(reconcile_max_tries)" "2" "UARF_RECONCILE_TRIES overrides the polling window"
+unset UARF_RECONCILE_TRIES
 
 setup_sandbox "tcx_ingress_link"
-printf '\177ELF' > "$UA2F_EBPF_OBJ"
+printf '\177ELF' > "$UARF_EBPF_OBJ"
 UCI_ebpf_enabled=1
 UCI_ebpf_dir=ingress
 UCI_tcp_win=65535
 UCI_bypass_443=1
 MOCK_TC_FILTER_OUTPUT=""
-mkdir -p "$UA2F_SYSFS_NET/br-lan" "$UA2F_PROC_DIR/4242/fdinfo"
-printf '11\n' > "$UA2F_SYSFS_NET/br-lan/ifindex"
+mkdir -p "$UARF_SYSFS_NET/br-lan" "$UARF_PROC_DIR/4242/fdinfo"
+printf '11\n' > "$UARF_SYSFS_NET/br-lan/ifindex"
 start_service
-assert_not_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "tcp dport 443 return" "no TCX link yet must keep bypass_443=0"
+assert_not_contains "$(cat "$SANDBOX/loaded_uarf.nft")" "tcp dport 443 return" "no TCX link yet must keep bypass_443=0"
 
-# Fake /proc/<pid>/comm + fdinfo for ua2f-core holding a TCX ingress link.
-printf 'ua2f-core\n' > "$UA2F_PROC_DIR/4242/comm"
-printf 'link_type:\ttcx\nifindex:\t11\nattach_type:\t46 (ingress)\n' > "$UA2F_PROC_DIR/4242/fdinfo/10"
-ebpf_tc_attached "br-lan" || fail "TCX ingress link in ua2f-core fdinfo must count as attached"
+# Fake /proc/<pid>/comm + fdinfo for uarf-core holding a TCX ingress link.
+printf 'uarf-core\n' > "$UARF_PROC_DIR/4242/comm"
+printf 'link_type:\ttcx\nifindex:\t11\nattach_type:\t46 (ingress)\n' > "$UARF_PROC_DIR/4242/fdinfo/10"
+ebpf_tc_attached "br-lan" || fail "TCX ingress link in uarf-core fdinfo must count as attached"
 reconcile_ebpf_firewall "br-lan" || fail "reconcile must succeed once the TCX ingress link appears"
-assert_not_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "tcp dport 443 return" "TCX ingress link retains HTTPS fallback"
+assert_not_contains "$(cat "$SANDBOX/loaded_uarf.nft")" "tcp dport 443 return" "TCX ingress link retains HTTPS fallback"
 assert_not_contains "$(cat "$FW4_CHAIN")" "offload HTTPS" "TCX link cannot offload HTTPS with window rewriting"
 assert_contains "$(cat "$LOG_FILE")" "refreshing protected firewall" "logged TCX attach reconciliation"
 
 # Bare attach_type 46 (without the "(ingress)" suffix) must also be accepted.
-printf 'link_type:\ttcx\nifindex:\t11\nattach_type:\t46\n' > "$UA2F_PROC_DIR/4242/fdinfo/10"
+printf 'link_type:\ttcx\nifindex:\t11\nattach_type:\t46\n' > "$UARF_PROC_DIR/4242/fdinfo/10"
 ebpf_tc_attached "br-lan" || fail "bare TCX attach_type 46 must be accepted"
 
 # TCX egress links (attach_type 47) must never be mistaken for ingress.
 setup_sandbox "tcx_egress_link"
-printf '\177ELF' > "$UA2F_EBPF_OBJ"
+printf '\177ELF' > "$UARF_EBPF_OBJ"
 UCI_ebpf_enabled=1
 UCI_ebpf_dir=ingress
 UCI_tcp_win=65535
 UCI_bypass_443=1
 MOCK_TC_FILTER_OUTPUT=""
-mkdir -p "$UA2F_SYSFS_NET/br-lan" "$UA2F_PROC_DIR/4242/fdinfo"
-printf '11\n' > "$UA2F_SYSFS_NET/br-lan/ifindex"
-printf 'ua2f-core\n' > "$UA2F_PROC_DIR/4242/comm"
-printf 'link_type:\ttcx\nifindex:\t11\nattach_type:\t47 (egress)\n' > "$UA2F_PROC_DIR/4242/fdinfo/10"
+mkdir -p "$UARF_SYSFS_NET/br-lan" "$UARF_PROC_DIR/4242/fdinfo"
+printf '11\n' > "$UARF_SYSFS_NET/br-lan/ifindex"
+printf 'uarf-core\n' > "$UARF_PROC_DIR/4242/comm"
+printf 'link_type:\ttcx\nifindex:\t11\nattach_type:\t47 (egress)\n' > "$UARF_PROC_DIR/4242/fdinfo/10"
 if ebpf_tc_attached "br-lan"; then
 	fail "TCX egress link (attach_type 47) must not count as ingress"
 fi
 start_service
-assert_not_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "tcp dport 443 return" "TCX egress link must force bypass_443=0"
+assert_not_contains "$(cat "$SANDBOX/loaded_uarf.nft")" "tcp dport 443 return" "TCX egress link must force bypass_443=0"
 assert_not_contains "$(cat "$FW4_CHAIN")" "offload HTTPS" "TCX egress link must not leave an fw4 443 offload rule"
-[ ! -e "$UA2F_RECONCILE_TOKEN_FILE" ] || fail "egress TC must not launch bypass restoration"
+[ ! -e "$UARF_RECONCILE_TOKEN_FILE" ] || fail "egress TC must not launch bypass restoration"
 
 # A TCX link on a different ifindex must not satisfy this interface.
 setup_sandbox "tcx_ifindex_mismatch"
-printf '\177ELF' > "$UA2F_EBPF_OBJ"
+printf '\177ELF' > "$UARF_EBPF_OBJ"
 UCI_ebpf_enabled=1
 UCI_ebpf_dir=ingress
 UCI_tcp_win=65535
 UCI_bypass_443=1
 MOCK_TC_FILTER_OUTPUT=""
-mkdir -p "$UA2F_SYSFS_NET/br-lan" "$UA2F_PROC_DIR/4242/fdinfo"
-printf '11\n' > "$UA2F_SYSFS_NET/br-lan/ifindex"
-printf 'ua2f-core\n' > "$UA2F_PROC_DIR/4242/comm"
-printf 'link_type:\ttcx\nifindex:\t99\nattach_type:\t46 (ingress)\n' > "$UA2F_PROC_DIR/4242/fdinfo/10"
+mkdir -p "$UARF_SYSFS_NET/br-lan" "$UARF_PROC_DIR/4242/fdinfo"
+printf '11\n' > "$UARF_SYSFS_NET/br-lan/ifindex"
+printf 'uarf-core\n' > "$UARF_PROC_DIR/4242/comm"
+printf 'link_type:\ttcx\nifindex:\t99\nattach_type:\t46 (ingress)\n' > "$UARF_PROC_DIR/4242/fdinfo/10"
 if ebpf_tc_attached "br-lan"; then
 	fail "TCX link ifindex 99 must not match br-lan ifindex 11"
 fi
 start_service
-assert_not_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "tcp dport 443 return" "TCX ifindex mismatch must force bypass_443=0"
+assert_not_contains "$(cat "$SANDBOX/loaded_uarf.nft")" "tcp dport 443 return" "TCX ifindex mismatch must force bypass_443=0"
 assert_not_contains "$(cat "$FW4_CHAIN")" "offload HTTPS" "TCX ifindex mismatch must not leave an fw4 443 offload rule"
-[ ! -e "$UA2F_RECONCILE_TOKEN_FILE" ] || fail "mismatched TC must not launch bypass restoration"
+[ ! -e "$UARF_RECONCILE_TOKEN_FILE" ] || fail "mismatched TC must not launch bypass restoration"
 
 # --- Test 18: hot restart must ignore the old PID's TCX/tc attachment ---
 # Old PID 10242 still holds a TCX ingress link while the new instance starts.
 # It must not satisfy the probe, so the initial firewall stays fail-closed.
 setup_sandbox "hot_restart_tcx_race"
-printf '\177ELF' > "$UA2F_EBPF_OBJ"
+printf '\177ELF' > "$UARF_EBPF_OBJ"
 UCI_ebpf_enabled=1
 UCI_ebpf_dir=ingress
 UCI_ttl=64
 UCI_bypass_443=1
-MOCK_TC_FILTER_OUTPUT='filter protocol all pref 49152 bpf chain 0 handle 0x1 ua2f_tc_fastpath:[42] direct-action id 42 jited'
-mkdir -p "$UA2F_SYSFS_NET/br-lan" "$UA2F_PROC_DIR/10242/fdinfo"
-printf '11\n' > "$UA2F_SYSFS_NET/br-lan/ifindex"
-printf 'ua2f-core\n' > "$UA2F_PROC_DIR/10242/comm"
-printf 'link_type:\ttcx\nifindex:\t11\nattach_type:\t46 (ingress)\n' > "$UA2F_PROC_DIR/10242/fdinfo/10"
-assert_eq "$(list_ua2f_core_pids)" "10242" "list_ua2f_core_pids finds the old ua2f-core PID"
+MOCK_TC_FILTER_OUTPUT='filter protocol all pref 49152 bpf chain 0 handle 0x1 uarf_tc_fastpath:[42] direct-action id 42 jited'
+mkdir -p "$UARF_SYSFS_NET/br-lan" "$UARF_PROC_DIR/10242/fdinfo"
+printf '11\n' > "$UARF_SYSFS_NET/br-lan/ifindex"
+printf 'uarf-core\n' > "$UARF_PROC_DIR/10242/comm"
+printf 'link_type:\ttcx\nifindex:\t11\nattach_type:\t46 (ingress)\n' > "$UARF_PROC_DIR/10242/fdinfo/10"
+assert_eq "$(list_uarf_core_pids)" "10242" "list_uarf_core_pids finds the old uarf-core PID"
 if ebpf_tcx_link_attached "br-lan" "10242"; then
 	fail "old PID 10242 TCX link must be excluded from the new-instance probe"
 fi
@@ -1254,33 +1254,33 @@ if ebpf_tc_attached "br-lan" "10242"; then
 	fail "old PID 10242 must block the legacy tc fallback while it is still alive"
 fi
 
-UA2F_RECONCILE_TRIES=2
-export UA2F_RECONCILE_TRIES
+UARF_RECONCILE_TRIES=2
+export UARF_RECONCILE_TRIES
 start_service
-assert_not_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "tcp dport 443 return" "hot restart with only old PID TCX must start fail-closed"
-[ ! -e "$UA2F_RECONCILE_TOKEN_FILE" ] || fail "old TC must not launch bypass restoration"
+assert_not_contains "$(cat "$SANDBOX/loaded_uarf.nft")" "tcp dport 443 return" "hot restart with only old PID TCX must start fail-closed"
+[ ! -e "$UARF_RECONCILE_TOKEN_FILE" ] || fail "old TC must not launch bypass restoration"
 
 # Prove the reconcile timeout fallback: first simulate a leaked bypass_443=1
 # (unexcluded probe sees the old TCX link), then time out and force fail-closed.
 apply_uci_firewall 0
-assert_not_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "tcp dport 443 return" "old TCX link cannot reopen HTTPS fallback"
+assert_not_contains "$(cat "$SANDBOX/loaded_uarf.nft")" "tcp dport 443 return" "old TCX link cannot reopen HTTPS fallback"
 reconcile_ebpf_firewall "br-lan" "" "10242" || true
-assert_not_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "tcp dport 443 return" "reconcile timeout must fall back to bypass_443=0 while old PID lives"
+assert_not_contains "$(cat "$SANDBOX/loaded_uarf.nft")" "tcp dport 443 return" "reconcile timeout must fall back to bypass_443=0 while old PID lives"
 
 # New instance PID 11972 attaches TCX ingress; only then restore bypass_443=1.
-mkdir -p "$UA2F_PROC_DIR/11972/fdinfo"
-printf 'ua2f-core\n' > "$UA2F_PROC_DIR/11972/comm"
-printf 'link_type:\ttcx\nifindex:\t11\nattach_type:\t46 (ingress)\n' > "$UA2F_PROC_DIR/11972/fdinfo/11"
-assert_eq "$(list_ua2f_core_pids)" "10242 11972" "list_ua2f_core_pids reports both hot-restart PIDs"
+mkdir -p "$UARF_PROC_DIR/11972/fdinfo"
+printf 'uarf-core\n' > "$UARF_PROC_DIR/11972/comm"
+printf 'link_type:\ttcx\nifindex:\t11\nattach_type:\t46 (ingress)\n' > "$UARF_PROC_DIR/11972/fdinfo/11"
+assert_eq "$(list_uarf_core_pids)" "10242 11972" "list_uarf_core_pids reports both hot-restart PIDs"
 ebpf_tcx_link_attached "br-lan" "10242" || fail "new PID 11972 TCX link must be detected despite old PID exclusion"
 reconcile_ebpf_firewall "br-lan" "" "10242" || fail "reconcile must succeed for new PID 11972 TCX attach"
-assert_not_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "tcp dport 443 return" "new PID TCX attachment retains HTTPS fallback"
+assert_not_contains "$(cat "$SANDBOX/loaded_uarf.nft")" "tcp dport 443 return" "new PID TCX attachment retains HTTPS fallback"
 assert_contains "$(cat "$LOG_FILE")" "refreshing protected firewall" "logged safe hot-restart TCX reconciliation"
 
 # Legacy tc attachment only counts once every excluded old PID has exited.
-rm -rf "$UA2F_PROC_DIR/10242" "$UA2F_PROC_DIR/11972"
+rm -rf "$UARF_PROC_DIR/10242" "$UARF_PROC_DIR/11972"
 ebpf_tc_attached "br-lan" "10242" || fail "legacy tc attachment must count after the excluded old PID exits"
-unset UA2F_RECONCILE_TRIES
+unset UARF_RECONCILE_TRIES
 
 # --- Test 19: LuCI i18n completeness (JS -> POT -> zh_Hans PO) ---
 # Every _('...') string in the LuCI view must have a matching msgid in the POT
@@ -1385,7 +1385,7 @@ reset_fw4_chain
 assert_contains "$(cat "$BRIDGE_FW4_CHAIN")" 'flow add @fb' "bridge fw4 flow_offload present before start"
 start_service
 assert_not_contains "$(cat "$BRIDGE_FW4_CHAIN")" 'flow add @fb' "bridge fw4 flow_offload removed to protect IPv6 NFQUEUE"
-[ -f "$UA2F_FW4_PATCHED_FLAG" ] || fail "bridge fw4 patch must set fw4_patched flag"
+[ -f "$UARF_FW4_PATCHED_FLAG" ] || fail "bridge fw4 patch must set fw4_patched flag"
 stop_service
 assert_contains "$(cat "$BRIDGE_FW4_CHAIN")" 'flow add @fb' "stop restores bridge fw4 flow_offload via fw4 reload"
 

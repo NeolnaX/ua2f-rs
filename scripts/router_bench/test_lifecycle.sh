@@ -2,7 +2,7 @@
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/lifecycle.sh"
-TEST_DIR="$(mktemp -d /tmp/ua2f-lifecycle-test.XXXXXX)"
+TEST_DIR="$(mktemp -d /tmp/uarf-lifecycle-test.XXXXXX)"
 trap 'rm -rf "$TEST_DIR"' EXIT
 UCI_BACKUP_READY=0
 ROUTER_TOUCHED=0
@@ -11,14 +11,14 @@ FAIL_RESTORE=0
 log() { printf '%s\n' "$*"; }
 rsh() {
     local code="$*"
-    code="${code//\/etc\/config\/ua2f_rs/$TEST_DIR/config}"
-    code="${code//\/tmp\/ua2f-bench-uci./$TEST_DIR/ua2f-bench-uci.}"
+    code="${code//\/etc\/config\/uarf/$TEST_DIR/config}"
+    code="${code//\/tmp\/uarf-bench-uci./$TEST_DIR/uarf-bench-uci.}"
     code="${code//fw4 reload/:}"
-    code="${code//\/etc\/init.d\/ua2f-rs restart/:}"
+    code="${code//\/etc\/init.d\/uarf restart/:}"
     if [ "$FAIL_COPY" = 1 ] && [[ "$code" == *mktemp* ]]; then return 1; fi
     if [ "$FAIL_RESTORE" = 1 ] && [[ "$code" == *'test -f'* ]]; then return 1; fi
     # Map sandbox backup paths back to the runner's validated namespace.
-    bash -c "$code" | sed "s|$TEST_DIR/ua2f-bench-uci.|/tmp/ua2f-bench-uci.|g"
+    bash -c "$code" | sed "s|$TEST_DIR/uarf-bench-uci.|/tmp/uarf-bench-uci.|g"
 }
 for config in first_config user_changed_config; do
     printf '%s\n' "$config" > "$TEST_DIR/config"

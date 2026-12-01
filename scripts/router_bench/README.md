@@ -1,4 +1,4 @@
-# UA2F-RS 真机全矩阵性能基准测试套件 (`scripts/router_bench/`)
+# UARF 真机全矩阵性能基准测试套件 (`scripts/router_bench/`)
 
 本目录包含一套完全独立、零外部 Rust crate 依赖、零仓库二进制污染的真机性能压测套件，用于在 OpenWrt / ImmortalWrt 路由器（如 Ruijie RG-X60，`Linux 6.18.60 aarch64`）上复现高精度五模式 × 五工作负载 + `iperf3` 全矩阵性能基准测试。
 
@@ -8,7 +8,7 @@
   - 支持可重复 `--listen <IP:PORT>`、lazy 复用线程池、`TCP_NODELAY` 与 `listen(..., 1024)` 高并发队列
   - 路由：`/1k/...`、`/64k/...`、`/4m/...`（64 KiB 静态块流式写回，零内存暴涨）、`/cps/...`（短连接）、`/echo...`、`/__stats`、`/__reset`
 - [`bench_cli/`](bench_cli/) — 纯标准库高并发发包端客户端，支持 `keepalive` / `cps` / `split` / `close` 四种工作负载、微秒级延迟分位数（Min / Avg / P50 / P95 / P99 / Max）、warmup 后自动 `/__reset`、结束后自动 `/__stats` 校验与 `--json` 输出
-- [`build.sh`](build.sh) — 通过 `CARGO_TARGET_DIR` 将构建产物输出到外部目录（默认 `/tmp/ua2f-router-bench-build`，可通过 `BENCH_BUILD_DIR` 或 `--build-dir` 指定），自动编译并校验 `bench_srv_aarch64` 为静态 `AArch64` ELF（`INTERP = 0`）
+- [`build.sh`](build.sh) — 通过 `CARGO_TARGET_DIR` 将构建产物输出到外部目录（默认 `/tmp/uarf-router-bench-build`，可通过 `BENCH_BUILD_DIR` 或 `--build-dir` 指定），自动编译并校验 `bench_srv_aarch64` 为静态 `AArch64` ELF（`INTERP = 0`）
 - [`run_router_bench.sh`](run_router_bench.sh) — 全自动真机压测编排器，覆盖 5 种配置模式、Verifier/TCX 挂载耗时、进程 + 整机/SoftIRQ CPU、内存、`iperf3` + `conntrack OFFLOAD`、`eBPF TC stats` 与 `shutdown stats`。INT/TERM 明确退出，统一通过 EXIT 恢复配置；每轮使用独立备份，恢复失败保留备份并报错。
 - [`render_report.py`](render_report.py) — CPU 差值计算、syslog 统计解析与 `results.json` / `report.md` 自动渲染器
 - [`selftest.sh`](selftest.sh) — 本机 Loopback 全套编译、语法、API 与 4 模式客户端自测脚本（绝不触碰路由器）
@@ -35,13 +35,13 @@
 
 ```bash
 # 1. 编译与本机自测（零二进制污染仓库）
-BUILD_DIR="/tmp/ua2f-router-bench-build"
+BUILD_DIR="/tmp/uarf-router-bench-build"
 scripts/router_bench/selftest.sh --build-dir "$BUILD_DIR"
 
 # 2. 在真机路由器上执行全矩阵压测（默认 full 规模）
 scripts/router_bench/run_router_bench.sh \
   --router root@192.168.23.1 \
   --build-dir "$BUILD_DIR" \
-  --out-dir /tmp/ua2f-router-bench-results \
+  --out-dir /tmp/uarf-router-bench-results \
   --modes all
 ```

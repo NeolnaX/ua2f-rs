@@ -38,10 +38,10 @@ fn main() {
         stream
             .set_write_timeout(Some(Duration::from_secs(2)))
             .unwrap();
-        stream.write_all(b"ua2f-tcp").unwrap();
+        stream.write_all(b"uarf-tcp").unwrap();
         let mut marker = [0; 8];
         stream.read_exact(&mut marker).unwrap();
-        assert_eq!(&marker, b"ua2f-tcp");
+        assert_eq!(&marker, b"uarf-tcp");
         println!("PASS {addr} TCP handshake and exact echo without core");
         return;
     }

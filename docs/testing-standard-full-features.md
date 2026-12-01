@@ -1,6 +1,6 @@
-# UA2F-RS Physical Router Full-Feature Acceptance Test Standard (v2.0)
+# UARF Physical Router Full-Feature Acceptance Test Standard (v2.0)
 
-本标准定义面向实机 OpenWrt / ImmortalWrt 路由器（基准环境：`192.168.23.1`，`mediatek/filogic` aarch64，Linux 6.18.60）的 **全功能端到端验收测试规范**。目标是以 **零外网污染、零配置残留、线速级/包头级真值观测** 的方式，完整覆盖 `ua2f-rs` 核心数据面、eBPF TCX、nftables/fw4 防火墙、DPI Desync、大包 UDP、故障恢复与 LuCI 控制面的全部功能。
+本标准定义面向实机 OpenWrt / ImmortalWrt 路由器（基准环境：`192.168.23.1`，`mediatek/filogic` aarch64，Linux 6.18.60）的 **全功能端到端验收测试规范**。目标是以 **零外网污染、零配置残留、线速级/包头级真值观测** 的方式，完整覆盖 `uarf` 核心数据面、eBPF TCX、nftables/fw4 防火墙、DPI Desync、大包 UDP、故障恢复与 LuCI 控制面的全部功能。
 
 ---
 
@@ -13,24 +13,24 @@
 ```text
 [宿主机 enp98s0: 192.168.23.202] ──(物理网口 lan1@eth0)──┐
                                                          ▼
-[netns: ua2f-s-lan] ──(veth-s-lanh 桥接)──► [br-lan (TCX ingress)]
+[netns: uarf-s-lan] ──(veth-s-lanh 桥接)──► [br-lan (TCX ingress)]
   192.168.23.250/24                          │  fw4 forward (selective flowtable)
-  2001:db8:23::2/64                          │  ua2f_rs postrouting_mangle (NFQUEUE)
-                                             ├──► veth-s-wanh ──► [netns: ua2f-s-wan]
+  2001:db8:23::2/64                          │  uarf postrouting_mangle (NFQUEUE)
+                                             ├──► veth-s-wanh ──► [netns: uarf-s-wan]
                                              │     198.51.102.2 (公网 IPv4)
                                              │     10.231.0.2   (私网 RFC1918)
                                              │     2001:db8:102::2 (公网 IPv6)
                                              │     fd23:2a2f::2 (私网 ULA)
                                              │     239.255.255.250 / ff05::1:3 (组播)
-                                             └──► tun-ua2f ────► [netns: ua2f-s-wan]
+                                             └──► tun-uarf ────► [netns: uarf-s-wan]
                                                    198.51.103.2 (TUN 豁免验证)
 ```
 
 ### 1.2 安全与清理红线
 
-1. **前置检查（Fail-Fast）**：若目标路由器已存在同名测试资源（`ua2f-s-lan` / `ua2f-s-wan` / `veth-s-*` / `tun-ua2f` / `table inet ua2f_suite`），或存在未提交的 `uci changes ua2f_rs`，立即中止不覆盖。
-2. **全量备份与无条件恢复**：执行前备份原始 `/etc/config/ua2f_rs`；无论测试通过或异常中断，`finally` 阶段必须删除全部临时命名空间、网卡、临时 IPv6 地址、临时 nft 表与 `fw4` 注释规则，恢复原始 UCI 并重启恢复至初始健康运行态。
-3. **线级真值校验**：在 `ua2f-s-wan` 内运行零依赖静态 Rust 探针 `wire_inspector`，通过绑定到 `veth-s-wanc` 的 `AF_PACKET` 原始套接字逐包记录到达的 IPv4/IPv6 包头与 L4 校验和、TCP 选项、序列号到达顺序及载荷，禁止仅凭进程存活或日志关键字判通过。
+1. **前置检查（Fail-Fast）**：若目标路由器已存在同名测试资源（`uarf-s-lan` / `uarf-s-wan` / `veth-s-*` / `tun-uarf` / `table inet uarf_suite`），或存在未提交的 `uci changes uarf`，立即中止不覆盖。
+2. **全量备份与无条件恢复**：执行前备份原始 `/etc/config/uarf`；无论测试通过或异常中断，`finally` 阶段必须删除全部临时命名空间、网卡、临时 IPv6 地址、临时 nft 表与 `fw4` 注释规则，恢复原始 UCI 并重启恢复至初始健康运行态。
+3. **线级真值校验**：在 `uarf-s-wan` 内运行零依赖静态 Rust 探针 `wire_inspector`，通过绑定到 `veth-s-wanc` 的 `AF_PACKET` 原始套接字逐包记录到达的 IPv4/IPv6 包头与 L4 校验和、TCP 选项、序列号到达顺序及载荷，禁止仅凭进程存活或日志关键字判通过。
 
 ---
 
@@ -53,7 +53,7 @@
 | `T2.5` | HTTP/1.0 Keep-Alive + 后续 `POST` | 两条请求 UA 均被改写 |
 | `T2.6` | `Transfer-Encoding: chunked`（带 chunk extension `1;ext=val`）+ 后续请求 | Chunked 边界解析正确，两条请求 UA 均被改写 |
 | `T2.7` | 自定义 UA（`custom_ua='CustomUA/9.9'`） | 分别测试短于/等于/长于模板长度的原始 UA：长度严格不变（截断或右侧空格补齐），TCP 序列号不偏移 |
-| `T2.8` | 丢包重传抗泄漏（在 `ua2f-s-wan` 注入首包 PSH+ACK 丢弃规则） | 客户端重传后服务端收到改写 UA；线级抓包中**首次与重传包均不得出现原始 UA** |
+| `T2.8` | 丢包重传抗泄漏（在 `uarf-s-wan` 注入首包 PSH+ACK 丢弃规则） | 客户端重传后服务端收到改写 UA；线级抓包中**首次与重传包均不得出现原始 UA** |
 | `T2.9` | 物理宿主机网卡实路径（`192.168.23.202` -> `192.168.23.1:18081` DNAT） | 流量经真实 `lan1@eth0` -> `br-lan` 完整改写并返回 |
 
 ### 域 3：协议豁免、HTTPS 旁路与非 HTTP 分类
@@ -61,7 +61,7 @@
 |---|---|---|
 | `T3.1` | 纯 UA 模式 + `bypass_443=1` | nft 含 `tcp dport 443 return` 且 `fw4` 含 `offload HTTPS`；发往 443 端口的明文 HTTP 不被改写 |
 | `T3.2` | 纯 UA 模式 + `bypass_443=0` | nft 不含 `tcp dport 443 return`；发往 443 端口的 HTTP 被改写 |
-| `T3.3` | SSH 22 端口豁免 | nft 含 `tcp dport 22 return`；即便停止 `ua2f-core`，22 端口 TCP 仍可连通回显 |
+| `T3.3` | SSH 22 端口豁免 | nft 含 `tcp dport 22 return`；即便停止 `uarf-core`，22 端口 TCP 仍可连通回显 |
 | `T3.4` | `bypass_intranet=1` vs `0`（IPv4 `10.231.0.2` 与 IPv6 ULA `fd23:2a2f::2`） | `=1` 时私网 UA 与 TTL/Hop Limit 保持原样；`=0` 时私网 UA 与 TTL/Hop Limit 均被改写 |
 | `T3.5` | 非 HTTP 二进制 TCP 分类（端口 `9000`） | 建连收发多轮非 HTTP 数据正常回显，conntrack 条目标记为 `mark=43`（`0x2b`） |
 
@@ -86,7 +86,7 @@
 |---|---|---|
 | `T6.1` | `block_quic=1`（`ebpf=0` & `ebpf=1`） | IPv4/IPv6 UDP/443 被丢弃；UDP/9001 正常回显 |
 | `T6.2` | `block_quic=0` | IPv4/IPv6 UDP/443 正常回显 |
-| `T6.3` | 组播/广播无条件豁免（`bypass_intranet=0, ttl=64, block_quic=1, ebpf_enabled=1`） | 路由器发往 `veth-s-wanh` 的 IPv4 组播 `239.255.255.250:443`、受限广播 `255.255.255.255:67`、IPv6 组播 `ff05::1:3:443`（发包 `TTL/Hop=33`）在**核心运行与核心停止两种状态下**均能到达 `ua2f-s-wan`，且不被 QUIC 拦截、不被 TTL 改写（保持 `33`） |
+| `T6.3` | 组播/广播无条件豁免（`bypass_intranet=0, ttl=64, block_quic=1, ebpf_enabled=1`） | 路由器发往 `veth-s-wanh` 的 IPv4 组播 `239.255.255.250:443`、受限广播 `255.255.255.255:67`、IPv6 组播 `ff05::1:3:443`（发包 `TTL/Hop=33`）在**核心运行与核心停止两种状态下**均能到达 `uarf-s-wan`，且不被 QUIC 拦截、不被 TTL 改写（保持 `33`） |
 
 ### 域 7：DPI Desync（乱序分片、低 TTL 伪包注入与回复豁免）
 | 用例 | 场景 | 通过标准 |
@@ -95,7 +95,7 @@
 | `T7.2` | `desync_reorder=1, desync_ports='443', bypass_443=1` | `bypass_443` 被覆盖，端口 `443` 正常触发乱序分片 |
 | `T7.3` | `desync_inject=1, desync_inject_ttl=3, desync_ports='8080'`（IPv4 & IPv6） | WAN 抓包捕获到伪造 `PSH+ACK` 包：`ttl == 3` 且 **`l4_csum_ok == false`**（故意错校验和），同时真实 HTTP 请求正常完成且 UA 被改写 |
 | `T7.4` | `desync_inject=1, bypass_443=1, desync_ports=''` | nft 回复规则含 `tcp sport != { 22, 443 }`，443 不触发伪包注入 |
-| `T7.5` | `desync_inject=1` 且 `ua2f-core` 停止（无队列监听） | 公网 TCP `198.51.102.2:8080` 超时失败（fail-closed）；私网 `10.231.0.2:8080` 与 TUN 路径 `tun-ua2f -> 198.51.103.2:8080` 均可正常握手并回显 |
+| `T7.5` | `desync_inject=1` 且 `uarf-core` 停止（无队列监听） | 公网 TCP `198.51.102.2:8080` 超时失败（fail-closed）；私网 `10.231.0.2:8080` 与 TUN 路径 `tun-uarf -> 198.51.103.2:8080` 均可正常握手并回显 |
 
 ### 域 8：大包重组 UDP 完整性与 65531B NLA 上限 Fail-Closed（`ebpf=0` & `ebpf=1`）
 | 用例 | 场景（`ttl=64, ipid_zero=1`） | 通过标准 |
@@ -108,19 +108,19 @@
 ### 域 9：Fail-Closed 生命周期、重启交接、崩溃拉起、热插拔与 Offload 模式
 | 用例 | 场景 | 通过标准 |
 |---|---|---|
-| `T9.1` | 连续 10 次 `/etc/init.d/ua2f-rs restart`（`ebpf=0` 5 次 + `ebpf=1` 5 次） | 10/10 成功切换新 PID，旧 PID 完全退出，4 队列全就绪（`copy_range=65531`），`ubus` `respawn_count == 0` |
+| `T9.1` | 连续 10 次 `/etc/init.d/uarf restart`（`ebpf=0` 5 次 + `ebpf=1` 5 次） | 10/10 成功切换新 PID，旧 PID 完全退出，4 队列全就绪（`copy_range=65531`），`ubus` `respawn_count == 0` |
 | `T9.2` | `SIGKILL` 崩溃自愈（`ebpf=1, ttl=64, bypass_443=1`） | 宕机窗口内公网 HTTP/HTTPS 均 fail-closed 超时且绝不出现 `tcp dport 443 return`；`procd` 自动拉起新 PID、重挂 TCX、恢复 UA/TTL 改写 |
-| `T9.3` | 非法 UCI（`ttl=999`）执行 `restart` | 命令返回非零退出码（经 `service_started` 透传）；原 PID 与 `inet ua2f_rs` 表不受影响，服务持续可用 |
-| `T9.4` | 并发 `reload_fw` 压测（10 次快速重载同时进行 100 次 Keep-Alive 请求） | 100/100 UA 改写成功零泄漏；`/var/run/ua2f-rs.nft` 完整且无残留临时文件 |
-| `T9.5` | Offload 模式切换（`auto` / `software` / `none`）与防火墙热插拔 | 各模式生成符合预期的 `fw4` 补丁或私有 flowtable；触发 `/etc/hotplug.d/firewall/95-ua2f-rs` 后规则保持完整 |
-| `T9.6` | 显式 `stop`、`enabled=0`、`handle_fw=0` | `table inet ua2f_rs` 被彻底清理，`fw4` 原始 offload 规则恢复，无孤儿进程 |
+| `T9.3` | 非法 UCI（`ttl=999`）执行 `restart` | 命令返回非零退出码（经 `service_started` 透传）；原 PID 与 `inet uarf` 表不受影响，服务持续可用 |
+| `T9.4` | 并发 `reload_fw` 压测（10 次快速重载同时进行 100 次 Keep-Alive 请求） | 100/100 UA 改写成功零泄漏；`/var/run/uarf.nft` 完整且无残留临时文件 |
+| `T9.5` | Offload 模式切换（`auto` / `software` / `none`）与防火墙热插拔 | 各模式生成符合预期的 `fw4` 补丁或私有 flowtable；触发 `/etc/hotplug.d/firewall/95-uarf` 后规则保持完整 |
+| `T9.6` | 显式 `stop`、`enabled=0`、`handle_fw=0` | `table inet uarf` 被彻底清理，`fw4` 原始 offload 规则恢复，无孤儿进程 |
 
 ### 域 10：LuCI 前端、UBUS/RPCD 状态与中文国际化
 | 用例 | 场景 | 通过标准 |
 |---|---|---|
-| `T10.1` | `ubus call service list '{"name":"ua2f-rs"}'` | 返回结构包含 `ua2f-rs.instances.*.running == true`，与 `ua2f_rs.js` 状态轮询契约一致 |
-| `T10.2` | 已安装 LuCI 资源与中文语言包完整性 | `/www/luci-static/resources/view/ua2f_rs.js`、menu JSON、ACL JSON、`/usr/lib/lua/luci/i18n/ua2f-rs.zh-cn.lmo` 均存在且覆盖核心配置项 |
-| `T10.3` | Web 可达性验证 | `http://192.168.23.1/luci-static/resources/view/ua2f_rs.js` 返回 HTTP `200` 且内容非空 |
+| `T10.1` | `ubus call service list '{"name":"uarf"}'` | 返回结构包含 `uarf.instances.*.running == true`，与 `uarf.js` 状态轮询契约一致 |
+| `T10.2` | 已安装 LuCI 资源与中文语言包完整性 | `/www/luci-static/resources/view/uarf.js`、menu JSON、ACL JSON、`/usr/lib/lua/luci/i18n/uarf.zh-cn.lmo` 均存在且覆盖核心配置项 |
+| `T10.3` | Web 可达性验证 | `http://192.168.23.1/luci-static/resources/view/uarf.js` 返回 HTTP `200` 且内容非空 |
 
 ---
 

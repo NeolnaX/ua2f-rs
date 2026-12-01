@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Helper for ua2f-rs router benchmark suite: CPU delta math, log parsing, and report rendering."""
+"""Helper for uarf router benchmark suite: CPU delta math, log parsing, and report rendering."""
 
 import argparse
 import datetime
@@ -98,11 +98,11 @@ def cmd_parse_logs(args):
     attach_line = None
 
     for line in lines:
-        if "[ua2f-core] eBPF TC stats" in line:
+        if "[uarf-core] eBPF TC stats" in line:
             ebpf_line = line
-        elif "[ua2f-core] shutdown stats:" in line:
+        elif "[uarf-core] shutdown stats:" in line:
             shutdown_line = line
-        elif "[ua2f-core] eBPF TC fast-path attached" in line or "verifier" in line.lower():
+        elif "[uarf-core] eBPF TC fast-path attached" in line or "verifier" in line.lower():
             attach_line = line
 
     result = {
@@ -182,7 +182,7 @@ def cmd_render(args):
 
     # Render Markdown report
     md = []
-    md.append("# UA2F-RS 真机全矩阵性能基准测试报告\n")
+    md.append("# UARF 真机全矩阵性能基准测试报告\n")
     md.append(f"- **生成时间 (UTC):** `{full_doc['generated_at']}`")
     md.append(f"- **路由器目标:** `{meta.get('router', 'unknown')}` (`{meta.get('router_uname', 'unknown')}`)")
     md.append(f"- **路由器 CPU / 内存:** `{meta.get('router_cpus', '?')}` 核 / `{meta.get('router_mem_kb', '?')} kB` (`USER_HZ=100`)")
@@ -240,7 +240,7 @@ def cmd_render(args):
         md.append(f"| {label} | {ebpf_str} | {load_s} | {mem_str} | {ipf_str} | {off_str} | {es_str} | {ss_str} |")
 
     md.append("\n## 二、 五大工作负载横向对比\n")
-    md.append("> **CPU 口径说明：** `进程 CPU%` 为 `ua2f-core` 自身 ticks 折算（`100%` = 1 核，`400%` = 4 核）；`整机 CPU% (SoftIRQ%)` 为路由器 `/proc/stat` 4 核总利用率（`0–100%`），真实反映内核态 eBPF TCX 与协议栈软中断开销。\n")
+    md.append("> **CPU 口径说明：** `进程 CPU%` 为 `uarf-core` 自身 ticks 折算（`100%` = 1 核，`400%` = 4 核）；`整机 CPU% (SoftIRQ%)` 为路由器 `/proc/stat` 4 核总利用率（`0–100%`），真实反映内核态 eBPF TCX 与协议栈软中断开销。\n")
 
     for wk_key, wk_title in WORKLOAD_META:
         concurrency = {

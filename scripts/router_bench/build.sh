@@ -2,7 +2,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-BUILD_DIR="${BENCH_BUILD_DIR:-/tmp/ua2f-router-bench-build}"
+BUILD_DIR="${BENCH_BUILD_DIR:-/tmp/uarf-router-bench-build}"
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -13,7 +13,7 @@ while [ "$#" -gt 0 ]; do
             ;;
         -h|--help)
             echo "Usage: $0 [--build-dir <DIR>]"
-            echo "Env:   BENCH_BUILD_DIR (default: /tmp/ua2f-router-bench-build)"
+            echo "Env:   BENCH_BUILD_DIR (default: /tmp/uarf-router-bench-build)"
             exit 0
             ;;
         *)

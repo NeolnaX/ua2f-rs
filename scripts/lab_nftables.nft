@@ -1,6 +1,6 @@
 flush ruleset
 
-table inet ua2f_lab {
+table inet uarf_lab {
   flowtable ft {
     hook ingress priority 0;
     devices = { lan0, wan0 };
@@ -16,7 +16,7 @@ table inet ua2f_lab {
     meta l4proto udp ct state established flow add @ft counter
     tcp dport { 22, 443 } ct state established flow add @ft counter
 
-    # 2. 经 ua2f-rs 判定为非 HTTP(43) 或单次连接已改写(45) 的流，延迟下发流表
+    # 2. 经 uarf 判定为非 HTTP(43) 或单次连接已改写(45) 的流，延迟下发流表
     meta l4proto tcp ct state established ct mark { 43, 45 } flow add @ft counter
   }
 

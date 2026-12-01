@@ -13,7 +13,7 @@ class ReadinessTests(unittest.TestCase):
             if cmd.startswith('pidof'):
                 return next(pids)
             if '/cmdline' in cmd:
-                return '\0'.join(['/usr/bin/ua2f-core', '-q', '10010', '-n', '2', '--ebpf', '/test/ua2f-ebpf'])
+                return '\0'.join(['/usr/bin/uarf-core', '-q', '10010', '-n', '2', '--ebpf', '/test/uarf-ebpf'])
             return next(queues)
         self.assertEqual(wait_core_ready(remote, ['42'], 1, 2, 10010, attempts=4, delay=0), '43')
 
@@ -22,7 +22,7 @@ class ReadinessTests(unittest.TestCase):
             if cmd.startswith('pidof'):
                 return '43'
             if '/cmdline' in cmd:
-                return '\0'.join(['/usr/bin/ua2f-core', '-q', '10010', '-n', '2'])
+                return '\0'.join(['/usr/bin/uarf-core', '-q', '10010', '-n', '2'])
             return '10020 43\n10021 43'
         with self.assertRaises(AssertionError):
             wait_core_ready(remote, ['42'], 0, 2, 10010, attempts=1, delay=0)
@@ -32,7 +32,7 @@ class ReadinessTests(unittest.TestCase):
             if cmd.startswith('pidof'):
                 return '43'
             if '/cmdline' in cmd:
-                return '/usr/bin/ua2f-core\0--ebpf-iface\0br-lan'
+                return '/usr/bin/uarf-core\0--ebpf-iface\0br-lan'
             return '10010 43'
         with self.assertRaises(AssertionError):
             wait_core_ready(remote, [], 1, 1, 10010, attempts=1, delay=0)
@@ -43,7 +43,7 @@ class ReadinessTests(unittest.TestCase):
             if cmd.startswith('pidof'):
                 return '43'
             if '/cmdline' in cmd:
-                return '\0'.join(['/usr/bin/ua2f-core', '-f', "Agent's --ebpf", '-q', '10010'])
+                return '\0'.join(['/usr/bin/uarf-core', '-f', "Agent's --ebpf", '-q', '10010'])
             return '10010 43'
         self.assertEqual(wait_core_ready(remote, [], 0, 1, 10010, attempts=1, delay=0), '43')
 
@@ -52,7 +52,7 @@ class ReadinessTests(unittest.TestCase):
             if cmd.startswith('pidof'):
                 return '43'
             if '/cmdline' in cmd:
-                return '\0'.join(['/usr/bin/ua2f-core', '-f', '--ebpf', '-q', '10010'])
+                return '\0'.join(['/usr/bin/uarf-core', '-f', '--ebpf', '-q', '10010'])
             return '10010 43'
         self.assertEqual(wait_core_ready(remote, [], 0, 1, 10010, attempts=1, delay=0), '43')
 
@@ -62,7 +62,7 @@ class ReadinessTests(unittest.TestCase):
             if cmd.startswith('pidof'):
                 return next(pids)
             if '/cmdline' in cmd:
-                return '\0'.join(['/usr/bin/ua2f-core', '-q', '10010'])
+                return '\0'.join(['/usr/bin/uarf-core', '-q', '10010'])
             return '10010 43'
         self.assertEqual(wait_core_ready(remote, ['42'], 0, 1, 10010, attempts=2, delay=0), '43')
 

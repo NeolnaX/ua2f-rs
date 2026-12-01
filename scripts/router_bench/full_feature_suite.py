@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Full-feature physical router acceptance suite for ua2f-rs (Standard v2.0).
+"""Full-feature physical router acceptance suite for uarf (Standard v2.0).
 
 Runs all 10 functional domains against an OpenWrt/ImmortalWrt router using
-strictly isolated network namespaces (`ua2f-s-lan`, `ua2f-s-wan`), zero-dependency
+strictly isolated network namespaces (`uarf-s-lan`, `uarf-s-wan`), zero-dependency
 wire-level packet inspection (`wire_inspector`), and guaranteed UCI/firewall cleanup.
 """
 
@@ -49,7 +49,7 @@ class RouterSuite:
         return self.ssh(cmd, check=check, timeout=timeout).stdout.strip()
 
     def lan_exec(self, args: str, check: bool = True, timeout: int = 20) -> str:
-        return self.remote(f"ip netns exec ua2f-s-lan {self.job}/wire_inspector {args}", check=check, timeout=timeout)
+        return self.remote(f"ip netns exec uarf-s-lan {self.job}/wire_inspector {args}", check=check, timeout=timeout)
 
     def root_exec(self, args: str, check: bool = True, timeout: int = 20) -> str:
         return self.remote(f"{self.job}/wire_inspector {args}", check=check, timeout=timeout)
@@ -71,28 +71,28 @@ class RouterSuite:
         return pkts
 
     def install_suite_fw4_rules(self):
-        """Insert temporary forward accept rules AFTER !ua2f-rs-ft offload rules and BEFORE handle_reject."""
+        """Insert temporary forward accept rules AFTER !uarf-ft offload rules and BEFORE handle_reject."""
         self.remote(
             """set -e
-# Clean existing ua2f-suite rules first
+# Clean existing uarf-suite rules first
 for chain in forward input; do
-    for h in $(nft -a list chain inet fw4 "$chain" 2>/dev/null | awk '/ua2f-suite/{print $NF}'); do
+    for h in $(nft -a list chain inet fw4 "$chain" 2>/dev/null | awk '/uarf-suite/{print $NF}'); do
         nft delete rule inet fw4 "$chain" handle "$h" 2>/dev/null || true
     done
 done
 IN_REJECT_H=$(nft -a list chain inet fw4 input | awk '/jump handle_reject/{print $NF; exit}')
 if [ -n "$IN_REJECT_H" ]; then
-    nft insert rule inet fw4 input position "$IN_REJECT_H" iifname "veth-s-wanh" meta l4proto ipv6-icmp accept comment '"ua2f-suite"'
+    nft insert rule inet fw4 input position "$IN_REJECT_H" iifname "veth-s-wanh" meta l4proto ipv6-icmp accept comment '"uarf-suite"'
 else
-    nft add rule inet fw4 input iifname "veth-s-wanh" meta l4proto ipv6-icmp accept comment '"ua2f-suite"'
+    nft add rule inet fw4 input iifname "veth-s-wanh" meta l4proto ipv6-icmp accept comment '"uarf-suite"'
 fi
 REJECT_H=$(nft -a list chain inet fw4 forward | awk '/jump handle_reject/{print $NF; exit}')
 if [ -n "$REJECT_H" ]; then
-    nft insert rule inet fw4 forward position "$REJECT_H" iifname "br-lan" oifname '{ "veth-s-wanh", "tun-ua2f" }' accept comment '"ua2f-suite"'
-    nft insert rule inet fw4 forward position "$REJECT_H" iifname '{ "veth-s-wanh", "tun-ua2f" }' oifname "br-lan" accept comment '"ua2f-suite"'
+    nft insert rule inet fw4 forward position "$REJECT_H" iifname "br-lan" oifname '{ "veth-s-wanh", "tun-uarf" }' accept comment '"uarf-suite"'
+    nft insert rule inet fw4 forward position "$REJECT_H" iifname '{ "veth-s-wanh", "tun-uarf" }' oifname "br-lan" accept comment '"uarf-suite"'
 else
-    nft add rule inet fw4 forward iifname "br-lan" oifname '{ "veth-s-wanh", "tun-ua2f" }' accept comment '"ua2f-suite"'
-    nft add rule inet fw4 forward iifname '{ "veth-s-wanh", "tun-ua2f" }' oifname "br-lan" accept comment '"ua2f-suite"'
+    nft add rule inet fw4 forward iifname "br-lan" oifname '{ "veth-s-wanh", "tun-uarf" }' accept comment '"uarf-suite"'
+    nft add rule inet fw4 forward iifname '{ "veth-s-wanh", "tun-uarf" }' oifname "br-lan" accept comment '"uarf-suite"'
 fi"""
         )
 
@@ -124,13 +124,13 @@ fi"""
             "desync_ports": "",
         }
         defaults.update(opts)
-        old_pids = self.remote("pidof ua2f-core || true").split()
+        old_pids = self.remote("pidof uarf-core || true").split()
         cmds = ["set -e"]
         for k, v in defaults.items():
             sv = str(v).replace("'", "'\"'\"'")
-            cmds.append(f"uci set ua2f_rs.main.{k}='{sv}'")
-        cmds.append("uci commit ua2f_rs")
-        cmds.append("/etc/init.d/ua2f-rs restart")
+            cmds.append(f"uci set uarf.main.{k}='{sv}'")
+        cmds.append("uci commit uarf")
+        cmds.append("/etc/init.d/uarf restart")
         self.remote("; ".join(cmds), timeout=35)
         self.install_suite_fw4_rules()
         if int(defaults["enabled"]) == 1:
@@ -154,9 +154,9 @@ fi"""
             print(f"[PASS] {tid:6s} ({entry['seconds']:5.2f}s) {title} -- {detail}", flush=True)
         except Exception as e:
             diag = self.remote(
-                "pidof ua2f-core || true; echo '---Q---'; cat /proc/net/netfilter/nfnetlink_queue 2>/dev/null || true; "
-                "echo '---NFT---'; nft list table inet ua2f_rs 2>/dev/null || true; "
-                "echo '---LOG---'; logread -e ua2f 2>/dev/null | tail -n 12",
+                "pidof uarf-core || true; echo '---Q---'; cat /proc/net/netfilter/nfnetlink_queue 2>/dev/null || true; "
+                "echo '---NFT---'; nft list table inet uarf 2>/dev/null || true; "
+                "echo '---LOG---'; logread -e uarf 2>/dev/null | tail -n 12",
                 check=False,
             )
             entry = {
@@ -174,18 +174,18 @@ fi"""
         # 0. Strict preflight: refuse to overwrite pre-existing test resources
         self.remote(
             """set -e
-for ns in ua2f-s-lan ua2f-s-wan; do
+for ns in uarf-s-lan uarf-s-wan; do
     if ip netns list | grep -q "^${ns}\\b"; then echo "pre-existing netns $ns" >&2; exit 1; fi
 done
-for dev in veth-s-lanh veth-s-wanh tun-ua2f; do
+for dev in veth-s-lanh veth-s-wanh tun-uarf; do
     if ip link show "$dev" >/dev/null 2>&1; then echo "pre-existing link $dev" >&2; exit 1; fi
 done
-if nft list table inet ua2f_suite >/dev/null 2>&1; then echo "pre-existing table ua2f_suite" >&2; exit 1; fi
-if [ -n "$(uci changes ua2f_rs)" ]; then echo "uncommitted uci changes ua2f_rs" >&2; exit 1; fi"""
+if nft list table inet uarf_suite >/dev/null 2>&1; then echo "pre-existing table uarf_suite" >&2; exit 1; fi
+if [ -n "$(uci changes uarf)" ]; then echo "uncommitted uci changes uarf" >&2; exit 1; fi"""
         )
-        self.job = self.remote("mktemp -d /tmp/ua2f-suite.XXXXXX")
-        assert self.job.startswith("/tmp/ua2f-suite."), self.job
-        self.remote(f"cp -a /etc/config/ua2f_rs {self.job}/ua2f_rs.orig")
+        self.job = self.remote("mktemp -d /tmp/uarf-suite.XXXXXX")
+        assert self.job.startswith("/tmp/uarf-suite."), self.job
+        self.remote(f"cp -a /etc/config/uarf {self.job}/uarf.orig")
         subprocess.run(
             ["scp", "-q", "-o", "BatchMode=yes", str(self.inspector_bin), f"{self.router}:{self.job}/wire_inspector"],
             check=True,
@@ -197,74 +197,74 @@ if [ -n "$(uci changes ua2f_rs)" ]; then echo "uncommitted uci changes ua2f_rs" 
 chmod +x {self.job}/wire_inspector
 
 # Create isolated namespaces
-ip netns add ua2f-s-lan
-ip netns add ua2f-s-wan
+ip netns add uarf-s-lan
+ip netns add uarf-s-wan
 
 # LAN client veth bridged to br-lan (traverses real br-lan TCX ingress!)
 ip link add veth-s-lanh type veth peer name veth-s-lanc
 ip link set veth-s-lanh master br-lan up
-ip link set veth-s-lanc netns ua2f-s-lan
-ip -n ua2f-s-lan link set lo up
-ip -n ua2f-s-lan addr add 192.168.23.250/24 dev veth-s-lanc
-ip -n ua2f-s-lan addr add 2001:db8:23::2/64 dev veth-s-lanc nodad
-ip -n ua2f-s-lan link set veth-s-lanc up
-ip -n ua2f-s-lan route add default via 192.168.23.1 dev veth-s-lanc
-ip -n ua2f-s-lan -6 route add default via 2001:db8:23::1 dev veth-s-lanc
-ip netns exec ua2f-s-lan sysctl -qw net.ipv4.tcp_timestamps=1
-ip netns exec ua2f-s-lan sysctl -qw net.ipv6.conf.all.accept_ra=0
-ip netns exec ua2f-s-lan sysctl -qw net.ipv6.conf.veth-s-lanc.accept_ra=0
+ip link set veth-s-lanc netns uarf-s-lan
+ip -n uarf-s-lan link set lo up
+ip -n uarf-s-lan addr add 192.168.23.250/24 dev veth-s-lanc
+ip -n uarf-s-lan addr add 2001:db8:23::2/64 dev veth-s-lanc nodad
+ip -n uarf-s-lan link set veth-s-lanc up
+ip -n uarf-s-lan route add default via 192.168.23.1 dev veth-s-lanc
+ip -n uarf-s-lan -6 route add default via 2001:db8:23::1 dev veth-s-lanc
+ip netns exec uarf-s-lan sysctl -qw net.ipv4.tcp_timestamps=1
+ip netns exec uarf-s-lan sysctl -qw net.ipv6.conf.all.accept_ra=0
+ip netns exec uarf-s-lan sysctl -qw net.ipv6.conf.veth-s-lanc.accept_ra=0
 ip addr add 2001:db8:23::1/64 dev br-lan nodad
 
 # WAN + Private Intranet veth
 ip link add veth-s-wanh type veth peer name veth-s-wanc
-ip link set veth-s-wanc netns ua2f-s-wan
+ip link set veth-s-wanc netns uarf-s-wan
 ip addr add 198.51.102.1/24 dev veth-s-wanh
 ip addr add 10.231.0.1/24 dev veth-s-wanh
 ip addr add 2001:db8:102::1/64 dev veth-s-wanh nodad
 ip addr add fd23:2a2f::1/64 dev veth-s-wanh nodad
 ip link set veth-s-wanh up
 
-# TUN-pattern veth for TUN exemption testing (matches "tun*" in ua2f-rs.init)
-ip link add tun-ua2f type veth peer name veth-s-tunc
-ip link set veth-s-tunc netns ua2f-s-wan
-ip addr add 198.51.103.1/24 dev tun-ua2f
-ip link set tun-ua2f up
+# TUN-pattern veth for TUN exemption testing (matches "tun*" in uarf.init)
+ip link add tun-uarf type veth peer name veth-s-tunc
+ip link set veth-s-tunc netns uarf-s-wan
+ip addr add 198.51.103.1/24 dev tun-uarf
+ip link set tun-uarf up
 
-# Configure ua2f-s-wan addresses, policy routing for tun-ua2f, and V6ONLY
-ip -n ua2f-s-wan link set lo up
-ip -n ua2f-s-wan addr add 198.51.102.2/24 dev veth-s-wanc
-ip -n ua2f-s-wan addr add 10.231.0.2/24 dev veth-s-wanc
-ip -n ua2f-s-wan addr add 2001:db8:102::2/64 dev veth-s-wanc nodad
-ip -n ua2f-s-wan addr add fd23:2a2f::2/64 dev veth-s-wanc nodad
-ip -n ua2f-s-wan link set veth-s-wanc up
-ip -n ua2f-s-wan route add default via 198.51.102.1 dev veth-s-wanc
-ip -n ua2f-s-wan -6 route add default via 2001:db8:102::1 dev veth-s-wanc
+# Configure uarf-s-wan addresses, policy routing for tun-uarf, and V6ONLY
+ip -n uarf-s-wan link set lo up
+ip -n uarf-s-wan addr add 198.51.102.2/24 dev veth-s-wanc
+ip -n uarf-s-wan addr add 10.231.0.2/24 dev veth-s-wanc
+ip -n uarf-s-wan addr add 2001:db8:102::2/64 dev veth-s-wanc nodad
+ip -n uarf-s-wan addr add fd23:2a2f::2/64 dev veth-s-wanc nodad
+ip -n uarf-s-wan link set veth-s-wanc up
+ip -n uarf-s-wan route add default via 198.51.102.1 dev veth-s-wanc
+ip -n uarf-s-wan -6 route add default via 2001:db8:102::1 dev veth-s-wanc
 
-ip -n ua2f-s-wan addr add 198.51.103.2/24 dev veth-s-tunc
-ip -n ua2f-s-wan link set veth-s-tunc up
-ip -n ua2f-s-wan route add default via 198.51.103.1 dev veth-s-tunc table 103
-ip -n ua2f-s-wan rule add from 198.51.103.2/32 lookup 103 priority 100
+ip -n uarf-s-wan addr add 198.51.103.2/24 dev veth-s-tunc
+ip -n uarf-s-wan link set veth-s-tunc up
+ip -n uarf-s-wan route add default via 198.51.103.1 dev veth-s-tunc table 103
+ip -n uarf-s-wan rule add from 198.51.103.2/32 lookup 103 priority 100
 
-ip netns exec ua2f-s-wan sysctl -qw net.ipv6.bindv6only=1
-ip netns exec ua2f-s-wan sysctl -qw net.ipv4.tcp_timestamps=1
-ip netns exec ua2f-s-wan sysctl -qw net.ipv6.conf.all.accept_ra=0
-ip netns exec ua2f-s-wan sysctl -qw net.ipv6.conf.veth-s-wanc.accept_ra=0
+ip netns exec uarf-s-wan sysctl -qw net.ipv6.bindv6only=1
+ip netns exec uarf-s-wan sysctl -qw net.ipv4.tcp_timestamps=1
+ip netns exec uarf-s-wan sysctl -qw net.ipv6.conf.all.accept_ra=0
+ip netns exec uarf-s-wan sysctl -qw net.ipv6.conf.veth-s-wanc.accept_ra=0
 
 # Pin permanent IPv6 neighbors so NDP never stalls across isolated veths
 MAC_BRLAN="$(cat /sys/class/net/br-lan/address)"
-MAC_LANC="$(ip netns exec ua2f-s-lan cat /sys/class/net/veth-s-lanc/address)"
+MAC_LANC="$(ip netns exec uarf-s-lan cat /sys/class/net/veth-s-lanc/address)"
 MAC_WANH="$(cat /sys/class/net/veth-s-wanh/address)"
-MAC_WANC="$(ip netns exec ua2f-s-wan cat /sys/class/net/veth-s-wanc/address)"
-ip -n ua2f-s-lan -6 neigh replace 2001:db8:23::1 lladdr "$MAC_BRLAN" dev veth-s-lanc nud permanent
+MAC_WANC="$(ip netns exec uarf-s-wan cat /sys/class/net/veth-s-wanc/address)"
+ip -n uarf-s-lan -6 neigh replace 2001:db8:23::1 lladdr "$MAC_BRLAN" dev veth-s-lanc nud permanent
 ip -6 neigh replace 2001:db8:23::2 lladdr "$MAC_LANC" dev br-lan nud permanent
-ip -n ua2f-s-wan -6 neigh replace 2001:db8:102::1 lladdr "$MAC_WANH" dev veth-s-wanc nud permanent
-ip -n ua2f-s-wan -6 neigh replace fd23:2a2f::1 lladdr "$MAC_WANH" dev veth-s-wanc nud permanent
+ip -n uarf-s-wan -6 neigh replace 2001:db8:102::1 lladdr "$MAC_WANH" dev veth-s-wanc nud permanent
+ip -n uarf-s-wan -6 neigh replace fd23:2a2f::1 lladdr "$MAC_WANH" dev veth-s-wanc nud permanent
 ip -6 neigh replace 2001:db8:102::2 lladdr "$MAC_WANC" dev veth-s-wanh nud permanent
 ip -6 neigh replace fd23:2a2f::2 lladdr "$MAC_WANC" dev veth-s-wanh nud permanent
 
 # Router forwarding & DNAT table for physical host (192.168.23.202) path test
 nft -f - <<'EOF'
-table inet ua2f_suite {{
+table inet uarf_suite {{
   chain prerouting {{
     type nat hook prerouting priority -105; policy accept;
     iifname "br-lan" ip daddr {self.host} tcp dport 18081 dnat to 198.51.102.2:8080
@@ -276,8 +276,8 @@ table inet ua2f_suite {{
 }}
 EOF
 
-# Start wire_inspector server inside ua2f-s-wan
-ip netns exec ua2f-s-wan {self.job}/wire_inspector server \
+# Start wire_inspector server inside uarf-s-wan
+ip netns exec uarf-s-wan {self.job}/wire_inspector server \
   --iface veth-s-wanc --log {self.job}/wire.jsonl \
   --ports 80,443,8080,8081,22,9000 \
   --udp-ports 443,9001,67,547 \
@@ -300,9 +300,9 @@ done
         self.remote(
             f"""
 if [ -f {self.job}/server.pid ]; then kill $(cat {self.job}/server.pid) 2>/dev/null || true; fi
-nft delete table inet ua2f_suite 2>/dev/null || true
+nft delete table inet uarf_suite 2>/dev/null || true
 for chain in forward input; do
-    for h in $(nft -a list chain inet fw4 "$chain" 2>/dev/null | awk '/ua2f-suite/{{print $NF}}'); do
+    for h in $(nft -a list chain inet fw4 "$chain" 2>/dev/null | awk '/uarf-suite/{{print $NF}}'); do
         nft delete rule inet fw4 "$chain" handle "$h" 2>/dev/null || true
     done
 done
@@ -310,14 +310,14 @@ ip -6 neigh del 2001:db8:23::2 dev br-lan 2>/dev/null || true
 ip addr del 2001:db8:23::1/64 dev br-lan 2>/dev/null || true
 ip link del veth-s-lanh 2>/dev/null || true
 ip link del veth-s-wanh 2>/dev/null || true
-ip link del tun-ua2f 2>/dev/null || true
-ip netns del ua2f-s-lan 2>/dev/null || true
-ip netns del ua2f-s-wan 2>/dev/null || true
-if [ -f {self.job}/ua2f_rs.orig ]; then
-    cp -a {self.job}/ua2f_rs.orig /etc/config/ua2f_rs
-    uci commit ua2f_rs 2>/dev/null || true
+ip link del tun-uarf 2>/dev/null || true
+ip netns del uarf-s-lan 2>/dev/null || true
+ip netns del uarf-s-wan 2>/dev/null || true
+if [ -f {self.job}/uarf.orig ]; then
+    cp -a {self.job}/uarf.orig /etc/config/uarf
+    uci commit uarf 2>/dev/null || true
 fi
-/etc/init.d/ua2f-rs restart >/dev/null 2>&1 || true
+/etc/init.d/uarf restart >/dev/null 2>&1 || true
 rm -rf {self.job}
 """,
             check=False,
@@ -330,9 +330,9 @@ rm -rf {self.job}
     def run_domain_1(self):
         def t1_1():
             self.configure_uci(ebpf_enabled=1, ebpf_dir="ingress")
-            pid = self.remote("pidof ua2f-core")
+            pid = self.remote("pidof uarf-core")
             assert pid.isdigit(), f"bad pid: {pid}"
-            attached = self.remote(". /etc/init.d/ua2f-rs; ebpf_tc_attached br-lan && echo YES || echo NO")
+            attached = self.remote(". /etc/init.d/uarf; ebpf_tc_attached br-lan && echo YES || echo NO")
             assert attached == "YES", f"TCX ingress not attached: {attached}"
             fdinfo = self.remote(f"grep -h -E 'link_type:|attach_type:' /proc/{pid}/fdinfo/* 2>/dev/null || true")
             assert "tcx" in fdinfo and "46" in fdinfo, f"missing TCX ingress fdinfo: {fdinfo}"
@@ -343,14 +343,14 @@ rm -rf {self.job}
 
         def t1_2():
             self.configure_uci(ebpf_enabled=1, ebpf_dir="egress")
-            pid = self.remote("pidof ua2f-core")
+            pid = self.remote("pidof uarf-core")
             fdinfo = self.remote(f"grep -h -E 'link_type:|attach_type:' /proc/{pid}/fdinfo/* 2>/dev/null || true")
             assert "tcx" in fdinfo and "47" in fdinfo, f"missing TCX egress fdinfo: {fdinfo}"
             return f"pid={pid}, tcx egress(47) attached"
 
         def t1_3():
             self.configure_uci(ebpf_enabled=0)
-            pid = self.remote("pidof ua2f-core")
+            pid = self.remote("pidof uarf-core")
             cmd = self.remote(f"tr '\\0' ' ' < /proc/{pid}/cmdline")
             assert "--ebpf" not in cmd, f"unexpected --ebpf in cmdline: {cmd}"
             fdinfo = self.remote(f"grep -h 'link_type:' /proc/{pid}/fdinfo/* 2>/dev/null || true")
@@ -402,8 +402,8 @@ rm -rf {self.job}
             def t2_8_retransmit(ebpf_val=ebpf):
                 self.clear_wire_log()
                 self.remote(
-                    "ip netns exec ua2f-s-wan nft -f - <<'EOF'\n"
-                    "table inet ua2f_loss {\n"
+                    "ip netns exec uarf-s-wan nft -f - <<'EOF'\n"
+                    "table inet uarf_loss {\n"
                     "  chain input {\n"
                     "    type filter hook input priority 0; policy accept;\n"
                     "    tcp dport 8080 tcp flags & (psh | ack) == (psh | ack) limit rate 1/hour burst 1 packets counter drop\n"
@@ -421,7 +421,7 @@ rm -rf {self.job}
                         assert "RetransmitSecret" not in p.get("payload", ""), f"UA leaked on retransmit: {p}"
                     return f"captured {len(pkts)} segments (initial+retransmit), 0 original UA leak"
                 finally:
-                    self.remote("ip netns exec ua2f-s-wan nft delete table inet ua2f_loss 2>/dev/null || true", check=False)
+                    self.remote("ip netns exec uarf-s-wan nft delete table inet uarf_loss 2>/dev/null || true", check=False)
 
             self.record(f"T2.8.{tag}", f"[ebpf={ebpf}] Packet-loss TCP retransmission zero UA leak", t2_8_retransmit)
 
@@ -441,7 +441,7 @@ rm -rf {self.job}
 
         self.record("T2.7", "Custom User-Agent mode (shorter / equal / longer)", t2_7)
 
-        # T2.9 Physical host LAN NIC path (192.168.23.202 -> 192.168.23.1:18081 DNAT -> ua2f-s-wan)
+        # T2.9 Physical host LAN NIC path (192.168.23.202 -> 192.168.23.1:18081 DNAT -> uarf-s-wan)
         def t2_9():
             self.configure_uci(ebpf_enabled=1)
             ua = "PhysicalHostNIC/2026"
@@ -456,7 +456,7 @@ rm -rf {self.job}
                     data += chunk
             body = data.split(b"\r\n\r\n", 1)[1].decode()
             assert body == "UA=" + "F" * len(ua), f"physical NIC body={body!r}"
-            return f"enp98s0 -> lan1 -> br-lan -> ua2f-s-wan: {body}"
+            return f"enp98s0 -> lan1 -> br-lan -> uarf-s-wan: {body}"
 
         self.record("T2.9", "Physical host NIC end-to-end HTTP rewrite (192.168.23.202 -> 192.168.23.1)", t2_9)
 
@@ -466,7 +466,7 @@ rm -rf {self.job}
     def run_domain_3(self):
         def t3_1():
             self.configure_uci(ebpf_enabled=1, bypass_443=1, ttl=0, ipid_zero=0, tcp_ts_clear=0, tcp_win=0)
-            nft = self.remote("nft list table inet ua2f_rs")
+            nft = self.remote("nft list table inet uarf")
             fw4 = self.remote("nft list chain inet fw4 forward")
             assert "tcp dport 443 return" in nft, "missing tcp dport 443 return"
             assert "offload HTTPS" in fw4, "missing fw4 offload HTTPS"
@@ -477,7 +477,7 @@ rm -rf {self.job}
 
         def t3_2():
             self.configure_uci(ebpf_enabled=1, bypass_443=0)
-            nft = self.remote("nft list table inet ua2f_rs")
+            nft = self.remote("nft list table inet uarf")
             assert "tcp dport 443 return" not in nft, "unexpected tcp dport 443 return"
             ua = "HttpsInspectCheck/1"
             out = self.lan_exec(f"http --dst 198.51.102.2:443 --ua '{ua}' --mode single")
@@ -486,10 +486,10 @@ rm -rf {self.job}
 
         def t3_3():
             self.configure_uci(ebpf_enabled=1)
-            nft = self.remote("nft list table inet ua2f_rs")
+            nft = self.remote("nft list table inet uarf")
             assert "tcp dport 22 return" in nft
-            # Kill ua2f-core briefly (table stays installed fail-closed!) and verify port 22 STILL connects
-            self.remote("kill -9 $(pidof ua2f-core) 2>/dev/null || true")
+            # Kill uarf-core briefly (table stays installed fail-closed!) and verify port 22 STILL connects
+            self.remote("kill -9 $(pidof uarf-core) 2>/dev/null || true")
             out = self.lan_exec("tcp-echo --dst 198.51.102.2:22 --data SSH-EXEMPT --timeout-ms 2000")
             assert out == "OK", f"SSH/22 blocked during outage: {out}"
             # Wait for procd respawn
@@ -548,7 +548,7 @@ rm -rf {self.job}
 
             def t4_all(ebpf_val=ebpf):
                 self.configure_uci(ebpf_enabled=ebpf_val, ttl=64, ipid_zero=1, bypass_443=1)
-                nft = self.remote("nft list table inet ua2f_rs")
+                nft = self.remote("nft list table inet uarf")
                 fw4 = self.remote("nft list chain inet fw4 forward")
                 assert "flow add" not in nft and "offload " not in fw4, "flow offload must be disabled under L3"
                 assert "tcp dport 443 return" not in nft, "bypass_443 must be suppressed under L3 even with TCX"
@@ -622,7 +622,7 @@ rm -rf {self.job}
 
             def t5_combo(ebpf_val=ebpf):
                 self.configure_uci(ebpf_enabled=ebpf_val, tcp_ts_clear=1, tcp_win=32120, bypass_443=1)
-                nft = self.remote("nft list table inet ua2f_rs")
+                nft = self.remote("nft list table inet uarf")
                 assert "tcp dport 443 return" not in nft, "L4 tcp_ts_clear/tcp_win must suppress bypass_443"
                 self.clear_wire_log()
                 for dst in ("198.51.102.2:80", "198.51.102.2:443", "[2001:db8:102::2]:80", "[2001:db8:102::2]:443"):
@@ -662,17 +662,17 @@ rm -rf {self.job}
         def t6_3():
             # Unconditional multicast/broadcast exemption even with bypass_intranet=0, ttl=64, block_quic=1, ebpf=1
             self.configure_uci(ebpf_enabled=1, bypass_intranet=0, ttl=64, ipid_zero=1, block_quic=1)
-            nft = self.remote("nft list table inet ua2f_rs")
+            nft = self.remote("nft list table inet uarf")
             assert "224.0.0.0/4" in nft and "255.255.255.255" in nft and "ff00::/8" in nft
             for phase in ("running", "core_stopped"):
                 if phase == "core_stopped":
-                    # Stop ONLY ua2f-core process while keeping fail-closed nft rules active!
-                    self.remote("ubus call service set '{\"name\":\"ua2f-rs\",\"instances\":{}}' >/dev/null 2>&1 || true; kill -9 $(pidof ua2f-core) 2>/dev/null || true")
+                    # Stop ONLY uarf-core process while keeping fail-closed nft rules active!
+                    self.remote("ubus call service set '{\"name\":\"uarf\",\"instances\":{}}' >/dev/null 2>&1 || true; kill -9 $(pidof uarf-core) 2>/dev/null || true")
                     for _ in range(20):
-                        if not self.remote("pidof ua2f-core || true"):
+                        if not self.remote("pidof uarf-core || true"):
                             break
                         time.sleep(0.1)
-                    assert not self.remote("pidof ua2f-core || true"), "ua2f-core still running"
+                    assert not self.remote("pidof uarf-core || true"), "uarf-core still running"
                     # Verify protected public UDP IS fail-closed while stopped
                     assert self.lan_exec("udp-echo --dst 198.51.102.2:9001 --len 80 --expect drop --timeout-ms 1200") == "DROP"
 
@@ -721,7 +721,7 @@ rm -rf {self.job}
 
         def t7_2():
             self.configure_uci(ebpf_enabled=1, desync_reorder=1, desync_ports="443", bypass_443=1)
-            nft = self.remote("nft list table inet ua2f_rs")
+            nft = self.remote("nft list table inet uarf")
             assert "tcp dport 443 return" not in nft, "desync_ports=443 must override bypass_443"
             self.clear_wire_log()
             ua = "Reorder443Secret/1"
@@ -754,7 +754,7 @@ rm -rf {self.job}
 
         def t7_4():
             self.configure_uci(ebpf_enabled=1, desync_inject=1, bypass_443=1, desync_ports="")
-            nft = self.remote("nft list table inet ua2f_rs")
+            nft = self.remote("nft list table inet uarf")
             assert "tcp sport != { 22, 443 }" in nft, f"expected 443 excluded from reply inject: {nft}"
             assert "bypass" in [line for line in nft.splitlines() if "ct direction reply" in line and "queue" in line][0]
             return "reply SYN-ACK skips port 443 and retains queue bypass"
@@ -762,19 +762,19 @@ rm -rf {self.job}
         def t7_5():
             self.configure_uci(ebpf_enabled=1, desync_inject=1, bypass_intranet=1)
             # Stop core process ONLY while keeping managed fail-closed rules installed
-            self.remote("ubus call service set '{\"name\":\"ua2f-rs\",\"instances\":{}}' >/dev/null 2>&1 || true; kill -9 $(pidof ua2f-core) 2>/dev/null || true")
+            self.remote("ubus call service set '{\"name\":\"uarf\",\"instances\":{}}' >/dev/null 2>&1 || true; kill -9 $(pidof uarf-core) 2>/dev/null || true")
             for _ in range(20):
-                if not self.remote("pidof ua2f-core || true"):
+                if not self.remote("pidof uarf-core || true"):
                     break
                 time.sleep(0.1)
-            assert not self.remote("pidof ua2f-core || true")
+            assert not self.remote("pidof uarf-core || true")
             # Public TCP MUST fail closed (timeout)
             assert self.lan_exec("tcp-echo --dst 198.51.102.2:8080 --data PUB --expect drop --timeout-ms 1500") == "DROP"
             # Private RFC1918 & TUN-routed TCP MUST succeed despite desync_inject=1 & 0 listeners!
             assert self.lan_exec("tcp-echo --dst 10.231.0.2:8080 --data PRIV-OK --expect ok --timeout-ms 2000") == "OK"
             assert self.lan_exec("tcp-echo --dst 198.51.103.2:8080 --data TUN-OK --expect ok --timeout-ms 2000") == "OK"
             self.configure_uci(ebpf_enabled=1)
-            return "0 listeners + desync_inject=1: public dropped, private (10.231.0.2) & TUN (tun-ua2f) succeeded"
+            return "0 listeners + desync_inject=1: public dropped, private (10.231.0.2) & TUN (tun-uarf) succeeded"
 
         self.record("T7.1", "desync_reorder splits & reverses TCP segments on target port only (0 UA leak)", t7_1)
         self.record("T7.2", "desync_reorder with desync_ports=443 overrides bypass_443", t7_2)
@@ -828,31 +828,31 @@ rm -rf {self.job}
             for ebpf in (0, 1):
                 self.configure_uci(ebpf_enabled=ebpf)
                 for i in range(5):
-                    old_pids = self.remote("pidof ua2f-core || true").split()
-                    self.remote("/etc/init.d/ua2f-rs restart", timeout=30)
+                    old_pids = self.remote("pidof uarf-core || true").split()
+                    self.remote("/etc/init.d/uarf restart", timeout=30)
                     new_pid = wait_core_ready(self.remote, old_pids, ebpf, 4, 10010, attempts=40, delay=0.5)
                     assert new_pid not in old_pids
                     pids_seen.append(new_pid)
-                    ubus = json.loads(self.remote("ubus call service list '{\"name\":\"ua2f-rs\"}'"))
-                    inst = ubus["ua2f-rs"]["instances"]["ua2f-rs"]
+                    ubus = json.loads(self.remote("ubus call service list '{\"name\":\"uarf\"}'"))
+                    inst = ubus["uarf"]["instances"]["uarf"]
                     assert inst["running"] is True and inst["respawn_count"] == 0, f"unexpected respawn_count: {inst}"
             self.install_suite_fw4_rules()
             return f"10/10 consecutive restarts clean (5x ebpf=0, 5x ebpf=1), 0 respawn_count"
 
         def t9_2():
             self.configure_uci(ebpf_enabled=1, ttl=64, bypass_443=1)
-            old_pid = self.remote("pidof ua2f-core")
+            old_pid = self.remote("pidof uarf-core")
             # SIGKILL core directly (procd default respawn timeout is 5s)
             self.remote(f"kill -9 {old_pid}")
             time.sleep(0.3)
             # During outage window: 443 return MUST NOT appear, HTTP & HTTPS MUST fail closed!
-            nft_during = self.remote("nft list table inet ua2f_rs")
+            nft_during = self.remote("nft list table inet uarf")
             assert "tcp dport 443 return" not in nft_during, "bypass_443 appeared during crash outage!"
             assert self.lan_exec("tcp-echo --dst 198.51.102.2:80 --data CRASH --expect drop --timeout-ms 1200") == "DROP"
             assert self.lan_exec("tcp-echo --dst 198.51.102.2:443 --data CRASH443 --expect drop --timeout-ms 1200") == "DROP"
             # Wait for procd auto-respawn
             new_pid = wait_core_ready(self.remote, [old_pid], 1, 4, 10010, attempts=40, delay=0.5)
-            attached = self.remote(". /etc/init.d/ua2f-rs; ebpf_tc_attached br-lan && echo YES || echo NO")
+            attached = self.remote(". /etc/init.d/uarf; ebpf_tc_attached br-lan && echo YES || echo NO")
             assert attached == "YES", "TCX did not reattach after procd respawn"
             self.clear_wire_log()
             assert self.lan_exec("http --dst 198.51.102.2:443 --ua 'PostCrash443/1' --ttl 128") == "UA=" + "F" * 14
@@ -862,15 +862,15 @@ rm -rf {self.job}
 
         def t9_3():
             self.configure_uci(ebpf_enabled=1, ttl=0)
-            old_pid = self.remote("pidof ua2f-core")
+            old_pid = self.remote("pidof uarf-core")
             # Set invalid TTL=999 and invoke restart; must fail non-zero AND leave old PID + protection intact
-            p = self.ssh("uci set ua2f_rs.main.ttl='999'; uci commit ua2f_rs; /etc/init.d/ua2f-rs restart", check=False)
+            p = self.ssh("uci set uarf.main.ttl='999'; uci commit uarf; /etc/init.d/uarf restart", check=False)
             assert p.returncode != 0, f"invalid UCI restart unexpectedly exited 0: {p.stdout} {p.stderr}"
-            cur_pid = self.remote("pidof ua2f-core")
+            cur_pid = self.remote("pidof uarf-core")
             assert cur_pid == old_pid, f"invalid UCI replaced old daemon {old_pid} -> {cur_pid}"
             assert self.lan_exec("http --dst 198.51.102.2:8080 --ua 'StillAlive/1' --mode single") == "UA=" + "F" * 12
             # Also verify `start` propagates failure through service_started
-            p_start = self.ssh("/etc/init.d/ua2f-rs start", check=False)
+            p_start = self.ssh("/etc/init.d/uarf start", check=False)
             assert p_start.returncode != 0, "rc.common start swallowed invalid UCI via service_started"
             self.configure_uci(ebpf_enabled=1, ttl=0)
             return f"invalid ttl=999 rejected (restart rc={p.returncode}, start rc={p_start.returncode}), old pid {old_pid} intact"
@@ -879,7 +879,7 @@ rm -rf {self.job}
             self.configure_uci(ebpf_enabled=1)
             reloader = subprocess.Popen(
                 ["ssh", "-o", "BatchMode=yes", self.router,
-                 "set -e; for i in 1 2 3 4 5 6 7 8 9 10; do /etc/init.d/ua2f-rs reload_fw; done"],
+                 "set -e; for i in 1 2 3 4 5 6 7 8 9 10; do /etc/init.d/uarf reload_fw; done"],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
@@ -892,58 +892,58 @@ rm -rf {self.job}
                 _, err = reloader.communicate(timeout=30)
                 assert reloader.returncode == 0, f"reload_fw failed: {err}"
             self.install_suite_fw4_rules()
-            residue = self.remote("ls /var/run/ua2f-rs.nft.* 2>/dev/null || true")
+            residue = self.remote("ls /var/run/uarf.nft.* 2>/dev/null || true")
             assert residue == "", f"temp nft residue left behind: {residue}"
-            tail_char = self.remote("tail -n 1 /var/run/ua2f-rs.nft")
-            assert tail_char.strip() == "}", f"corrupted /var/run/ua2f-rs.nft tail: {tail_char!r}"
+            tail_char = self.remote("tail -n 1 /var/run/uarf.nft")
+            assert tail_char.strip() == "}", f"corrupted /var/run/uarf.nft tail: {tail_char!r}"
             return "100/100 keep-alive requests rewritten across 10 concurrent reload_fw calls, 0 temp residue"
 
         def t9_5():
             # auto (fw4 patch), software (own flowtable), none (no flowtable), plus hotplug script check
             self.configure_uci(ebpf_enabled=1, flow_offload="auto")
             fw4_auto = self.remote("nft list chain inet fw4 forward")
-            assert "!ua2f-rs-ft: offload UDP" in fw4_auto and "!ua2f-rs-ft: offload inspected non-HTTP flows" in fw4_auto
+            assert "!uarf-ft: offload UDP" in fw4_auto and "!uarf-ft: offload inspected non-HTTP flows" in fw4_auto
 
             self.configure_uci(ebpf_enabled=1, flow_offload="software")
-            nft_sw = self.remote("nft list table inet ua2f_rs")
+            nft_sw = self.remote("nft list table inet uarf")
             assert "flowtable ft" in nft_sw and "flags offload" not in nft_sw, f"software flowtable mismatch: {nft_sw}"
 
             self.configure_uci(ebpf_enabled=1, flow_offload="none")
-            nft_none = self.remote("nft list table inet ua2f_rs")
+            nft_none = self.remote("nft list table inet uarf")
             fw4_none = self.remote("nft list chain inet fw4 forward")
-            assert "flowtable" not in nft_none and "!ua2f-rs-ft:" not in fw4_none
+            assert "flowtable" not in nft_none and "!uarf-ft:" not in fw4_none
 
             # Trigger firewall hotplug in auto mode
             self.configure_uci(ebpf_enabled=1, flow_offload="auto")
-            self.remote("ACTION=reload sh /etc/hotplug.d/firewall/95-ua2f-rs")
+            self.remote("ACTION=reload sh /etc/hotplug.d/firewall/95-uarf")
             self.install_suite_fw4_rules()
             fw4_hp = self.remote("nft list chain inet fw4 forward")
-            assert "!ua2f-rs-ft: offload UDP" in fw4_hp
+            assert "!uarf-ft: offload UDP" in fw4_hp
             return "auto(fw4) / software(own ft) / none / firewall hotplug all verified"
 
         def t9_6():
             # Explicit stop (allow up to 3s for ct-destroy 1s SO_RCVTIMEO clean exit)
             self.configure_uci(ebpf_enabled=1, flow_offload="auto")
-            self.remote("/etc/init.d/ua2f-rs stop")
+            self.remote("/etc/init.d/uarf stop")
             for _ in range(30):
-                if not self.remote("pidof ua2f-core || true"):
+                if not self.remote("pidof uarf-core || true"):
                     break
                 time.sleep(0.1)
-            assert self.ssh("nft list table inet ua2f_rs", check=False).returncode != 0, "table remained after stop"
-            assert not self.remote("pidof ua2f-core || true"), "core remained after stop"
+            assert self.ssh("nft list table inet uarf", check=False).returncode != 0, "table remained after stop"
+            assert not self.remote("pidof uarf-core || true"), "core remained after stop"
 
             # enabled=0 restart
             self.configure_uci(enabled=0)
-            assert self.ssh("nft list table inet ua2f_rs", check=False).returncode != 0, "table remained with enabled=0"
-            assert not self.remote("pidof ua2f-core || true")
+            assert self.ssh("nft list table inet uarf", check=False).returncode != 0, "table remained with enabled=0"
+            assert not self.remote("pidof uarf-core || true")
 
             # handle_fw=0 restart (core runs, managed table absent)
             self.configure_uci(enabled=1, handle_fw=0)
-            assert self.ssh("nft list table inet ua2f_rs", check=False).returncode != 0, "table remained with handle_fw=0"
-            assert self.remote("pidof ua2f-core || true").isdigit(), "core did not start with handle_fw=0"
+            assert self.ssh("nft list table inet uarf", check=False).returncode != 0, "table remained with handle_fw=0"
+            assert self.remote("pidof uarf-core || true").isdigit(), "core did not start with handle_fw=0"
 
             self.configure_uci(enabled=1, handle_fw=1, ebpf_enabled=1)
-            return "explicit stop, enabled=0, and handle_fw=0 all cleanly removed inet ua2f_rs"
+            return "explicit stop, enabled=0, and handle_fw=0 all cleanly removed inet uarf"
 
         self.record("T9.1", "10 consecutive restarts (5x ebpf=0, 5x ebpf=1) with 0 respawn_count", t9_1)
         self.record("T9.2", "SIGKILL crash respawn stays fail-closed on 80/443 and auto-recovers TCX", t9_2)
@@ -957,41 +957,41 @@ rm -rf {self.job}
     # ------------------------------------------------------------------
     def run_domain_10(self):
         def t10_1():
-            ubus = json.loads(self.remote("ubus call service list '{\"name\":\"ua2f-rs\"}'"))
-            instances = ubus.get("ua2f-rs", {}).get("instances", {})
+            ubus = json.loads(self.remote("ubus call service list '{\"name\":\"uarf\"}'"))
+            instances = ubus.get("uarf", {}).get("instances", {})
             assert any(inst.get("running") is True for inst in instances.values()), f"ubus not running: {ubus}"
-            return f"ubus service list running=true (pid={instances['ua2f-rs']['pid']})"
+            return f"ubus service list running=true (pid={instances['uarf']['pid']})"
 
         def t10_2():
             checks = self.remote(
                 """set -e
-for f in /www/luci-static/resources/view/ua2f_rs.js \
-         /usr/share/luci/menu.d/luci-app-ua2f-rs.json \
-         /usr/share/rpcd/acl.d/luci-app-ua2f-rs.json \
-         /usr/lib/lua/luci/i18n/ua2f-rs.zh-cn.lmo; do
+for f in /www/luci-static/resources/view/uarf.js \
+         /usr/share/luci/menu.d/luci-app-uarf.json \
+         /usr/share/rpcd/acl.d/luci-app-uarf.json \
+         /usr/lib/lua/luci/i18n/uarf.zh-cn.lmo; do
     [ -s "$f" ] || { echo "missing $f" >&2; exit 1; }
 done
-grep -q "l3_desync" /www/luci-static/resources/view/ua2f_rs.js
-grep -q "desync_reorder" /www/luci-static/resources/view/ua2f_rs.js
-grep -q "block_quic" /www/luci-static/resources/view/ua2f_rs.js
+grep -q "l3_desync" /www/luci-static/resources/view/uarf.js
+grep -q "desync_reorder" /www/luci-static/resources/view/uarf.js
+grep -q "block_quic" /www/luci-static/resources/view/uarf.js
 echo OK"""
             )
             assert checks == "OK"
-            lmo_size = int(self.remote("wc -c < /usr/lib/lua/luci/i18n/ua2f-rs.zh-cn.lmo"))
+            lmo_size = int(self.remote("wc -c < /usr/lib/lua/luci/i18n/uarf.zh-cn.lmo"))
             assert lmo_size > 2000, f"zh-cn.lmo suspiciously small: {lmo_size}"
             return f"all 4 LuCI files present, zh-cn.lmo={lmo_size} bytes"
 
         def t10_3():
-            url = f"http://{self.host}/luci-static/resources/view/ua2f_rs.js"
+            url = f"http://{self.host}/luci-static/resources/view/uarf.js"
             with urllib.request.urlopen(url, timeout=5) as resp:
                 assert resp.status == 200, f"HTTP {resp.status}"
                 body = resp.read().decode("utf-8", errors="replace")
-                assert "UA2F-RS" in body and "desync_inject" in body
+                assert "UARF" in body and "desync_inject" in body
             return f"HTTP 200 ({len(body)} bytes) from {url}"
 
         self.record("T10.1", "UBUS service list contract matches LuCI getServiceStatus()", t10_1)
         self.record("T10.2", "Installed LuCI JS/menu/ACL/zh-cn.lmo integrity", t10_2)
-        self.record("T10.3", "LuCI HTTP endpoint serves ua2f_rs.js cleanly", t10_3)
+        self.record("T10.3", "LuCI HTTP endpoint serves uarf.js cleanly", t10_3)
 
     def run_all(self):
         t0 = time.monotonic()
@@ -1028,11 +1028,11 @@ echo OK"""
 
 
 def main():
-    parser = argparse.ArgumentParser(description="UA2F-RS Full-Feature Router Acceptance Suite (v2.0)")
+    parser = argparse.ArgumentParser(description="UARF Full-Feature Router Acceptance Suite (v2.0)")
     parser.add_argument("--router", default="root@192.168.23.1")
     parser.add_argument("--host", default="192.168.23.1")
     parser.add_argument("--inspector", required=True, type=Path, help="Path to aarch64 wire_inspector binary")
-    parser.add_argument("--output", default=Path("/tmp/ua2f-full-suite-results.json"), type=Path)
+    parser.add_argument("--output", default=Path("/tmp/uarf-full-suite-results.json"), type=Path)
     args = parser.parse_args()
 
     suite = RouterSuite(args.router, args.host, args.inspector, args.output)
