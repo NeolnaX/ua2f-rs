@@ -34,7 +34,7 @@ use crate::l3_desync::{
     apply_l3_l4_mutations, build_desync_inject_packet, build_desync_reorder_second_half,
     choose_desync_split_point, is_intranet_dst, truncate_desync_reorder_first_half, RawInjector,
 };
-use crate::netlink::{ConntrackDestroyListener, NfqSocket};
+use crate::netlink::{retry_queue_busy, ConntrackDestroyListener, NfqSocket, MAX_PACKET_COPY};
 use crate::packet::{parse_ip_packet, parse_tcp_from_ip, udp_dst_port, TCP_RST};
 
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
@@ -675,7 +675,13 @@ fn main() {
     let mut nfq_sockets = Vec::with_capacity(cfg.queue_count as usize);
     for idx in 0..cfg.queue_count {
         let qnum = cfg.queue_start + idx;
-        match NfqSocket::open(qnum, cfg.queue_maxlen, 16000) {
+        match retry_queue_busy(
+            || NfqSocket::open(qnum, cfg.queue_maxlen, MAX_PACKET_COPY),
+            || {
+                thread::sleep(Duration::from_millis(50));
+                !SHUTDOWN.load(Ordering::Relaxed)
+            },
+        ) {
             Ok(sock) => nfq_sockets.push((qnum, sock)),
             Err(e) => {
                 eprintln!(

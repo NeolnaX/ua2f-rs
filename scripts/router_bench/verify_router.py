@@ -7,6 +7,35 @@ import subprocess
 import time
 from pathlib import Path
 
+def core_has_ebpf(command):
+    """Match options, not an option-looking value of -f/--ebpf-iface/etc."""
+    value_options = {
+        '-q', '--queue-start', '-n', '--queues', '-f', '--ua', '--maxlen',
+        '--ebpf-iface', '--ebpf-dir', '--ttl', '--tcp-win',
+        '--desync-reorder-bytes', '--desync-reorder-packets',
+        '--desync-inject-ttl', '--desync-ports',
+    }
+    i = 1
+    while i < len(command):
+        if command[i] == '--ebpf':
+            return i + 1 < len(command) and bool(command[i + 1])
+        i += 2 if command[i] in value_options else 1
+    return False
+
+def read_queue_config(remote):
+    """Absent options use defaults; explicitly empty/invalid options are errors."""
+    values = []
+    for option, default in [('queues', 4), ('queue_start', 10010)]:
+        raw = remote(f'uci -q get ua2f_rs.main.{option} || echo {default}').strip()
+        if len(raw) > 9 or not raw.isascii() or not raw.isdigit() or (len(raw) > 1 and raw[0] == '0'):
+            raise AssertionError(f'invalid UCI {option}: {raw!r}')
+        values.append(int(raw))
+    queues, queue_start = values
+    queues = max(1, queues)
+    if queue_start > 65535 or queue_start + queues - 1 > 65535:
+        raise AssertionError('invalid UCI NFQUEUE range')
+    return queues, queue_start
+
 def wait_core_ready(remote, old_pids, ebpf, queues, queue_start, attempts=60, delay=.5):
     """Old queues and a transiently absent PID are not proof of a new start."""
     expected = set(range(queue_start, queue_start + queues))
@@ -17,7 +46,7 @@ def wait_core_ready(remote, old_pids, ebpf, queues, queue_start, attempts=60, de
             command = remote(f'cat /proc/{pid}/cmdline 2>/dev/null || true').split('\0')
             queue_rows = remote('cat /proc/net/netfilter/nfnetlink_queue 2>/dev/null || true')
             bound = {int(row.split()[0]) for row in queue_rows.splitlines() if row.split()}
-            if command[0] and ('--ebpf' in command) == bool(ebpf) and expected <= bound:
+            if command[0] and core_has_ebpf(command) == bool(ebpf) and expected <= bound:
                 return pid
         time.sleep(delay)
     raise AssertionError('new NFQUEUE generation not ready')
@@ -121,8 +150,7 @@ table inet ua2f_check {{
 EOF''')
         for ebpf in (0,1):
             old_pids = remote('pidof ua2f-core || true').split()
-            queues = int(remote('uci -q get ua2f_rs.main.queues || echo 4'))
-            queue_start = int(remote('uci -q get ua2f_rs.main.queue_start || echo 10010'))
+            queues, queue_start = read_queue_config(remote)
             remote(f"set -e; uci set ua2f_rs.main.enabled=1; uci set ua2f_rs.main.verbose={int(args.verbose)}; uci set ua2f_rs.main.ebpf_enabled={ebpf}; uci set ua2f_rs.main.bypass_intranet=1; uci commit ua2f_rs; /etc/init.d/ua2f-rs restart")
             wait_core_ready(remote, old_pids, ebpf, max(queues, 1), queue_start)
             if ebpf:

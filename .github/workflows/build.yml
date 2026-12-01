@@ -60,7 +60,7 @@ jobs:
       - name: Test OpenWrt init and release packaging scripts
         run: |
           sh scripts/test_openwrt_init.sh
-          python3 scripts/router_bench/test_verify_readiness.py
+          PYTHONDONTWRITEBYTECODE=1 python3 scripts/router_bench/test_verify_readiness.py
           bash scripts/test_package_release.sh
 
       - name: Install prebuilt bpf-linker (${{ env.BPF_LINKER_VERSION }})

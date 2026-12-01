@@ -101,17 +101,20 @@ setup_sandbox() {
 	NFT_LOG="$SANDBOX/nft.log"
 	LOG_FILE="$SANDBOX/syslog.log"
 	FW4_CHAIN="$SANDBOX/fw4_forward.rules"
+	BRIDGE_FW4_CHAIN="$SANDBOX/bridge_fw4_flow_offload.rules"
 	FW4_NEXT_HANDLE_FILE="$SANDBOX/fw4_next_handle"
 	PROCD_CMD_FILE="$SANDBOX/procd.cmd"
 	: > "$NFT_LOG"
 	: > "$LOG_FILE"
 	: > "$FW4_CHAIN"
+	: > "$BRIDGE_FW4_CHAIN"
 	: > "$PROCD_CMD_FILE"
 	echo "10" > "$FW4_NEXT_HANDLE_FILE"
 
 	MOCK_FW4_PRESENT=1
 	MOCK_FW4_FT_PRESENT=1
 	MOCK_FW4_DEFAULT_OFFLOAD=1
+	MOCK_BRIDGE_FW4_OFFLOAD=0
 	MOCK_NFT_INSERT_FAIL=0
 	MOCK_NFT_HW_FAIL=0
 	MOCK_NFT_SW_FAIL=0
@@ -153,11 +156,18 @@ setup_sandbox() {
 
 reset_fw4_chain() {
 	: > "$FW4_CHAIN"
+	: > "$BRIDGE_FW4_CHAIN"
 	if [ "$MOCK_FW4_PRESENT" -eq 1 ] && [ "$MOCK_FW4_DEFAULT_OFFLOAD" -eq 1 ]; then
 		local h
 		h="$(cat "$FW4_NEXT_HANDLE_FILE")"
 		echo "$((h + 1))" > "$FW4_NEXT_HANDLE_FILE"
 		printf 'meta l4proto { tcp, udp } flow offload @ft # handle %s\n' "$h" >> "$FW4_CHAIN"
+	fi
+	if [ "$MOCK_FW4_PRESENT" -eq 1 ] && [ "${MOCK_BRIDGE_FW4_OFFLOAD:-0}" -eq 1 ]; then
+		local bh
+		bh="$(cat "$FW4_NEXT_HANDLE_FILE")"
+		echo "$((bh + 1))" > "$FW4_NEXT_HANDLE_FILE"
+		printf 'meta ibrname "br-lan" meta l4proto { tcp, udp } flow add @fb # handle %s\n' "$bh" >> "$BRIDGE_FW4_CHAIN"
 	fi
 }
 
@@ -211,6 +221,20 @@ nft() {
 	if [ "${1:-}" = "-a" ] && [ "${2:-}" = "list" ] && [ "${3:-}" = "chain" ] && [ "${4:-}" = "inet" ] && [ "${5:-}" = "fw4" ] && [ "${6:-}" = "forward" ]; then
 		[ "$MOCK_FW4_PRESENT" -eq 1 ] || return 1
 		cat "$FW4_CHAIN"
+		return 0
+	fi
+
+	if [ "${1:-}" = "-a" ] && [ "${2:-}" = "list" ] && [ "${3:-}" = "chain" ] && [ "${4:-}" = "bridge" ] && [ "${5:-}" = "fw4" ] && [ "${6:-}" = "flow_offload" ]; then
+		[ "$MOCK_FW4_PRESENT" -eq 1 ] && [ "${MOCK_BRIDGE_FW4_OFFLOAD:-0}" -eq 1 ] || return 1
+		cat "$BRIDGE_FW4_CHAIN"
+		return 0
+	fi
+
+	if [ "${1:-}" = "delete" ] && [ "${2:-}" = "rule" ] && [ "${3:-}" = "bridge" ] && [ "${4:-}" = "fw4" ] && [ "${5:-}" = "flow_offload" ] && [ "${6:-}" = "handle" ]; then
+		local target_h="${7:-}"
+		local tmp="$SANDBOX/bridge_fw4_chain.tmp"
+		awk -v h="$target_h" '$NF != h { print }' "$BRIDGE_FW4_CHAIN" > "$tmp"
+		mv "$tmp" "$BRIDGE_FW4_CHAIN"
 		return 0
 	fi
 
@@ -315,6 +339,7 @@ assert_not_contains "$(cat "$NFT_LOG")" 'nft delete table inet ua2f_rs' "no stan
 MOCK_NFT_ALL_FAIL=1
 if reload_fw; then fail "atomic reload failure accepted"; fi
 assert_eq "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "$SAVED_RULESET" "failed reload retains old NFQUEUE table"
+assert_eq "$(cat "$UA2F_RUNTIME_NFT")" "$SAVED_RULESET" "failed reload does not publish rejected rules"
 
 # --- Test 2: discover_flow_devices with DSA bridge + PPPoE lower device + filtering ---
 for l3_option in ttl ipid_zero; do
@@ -327,6 +352,9 @@ for l3_option in ttl ipid_zero; do
 		assert_not_contains "$RULES" 'ct direction original ct mark 43 return' "L3 must inspect classified TCP too"
 		assert_contains "$RULES" 'meta l4proto udp ct direction original counter queue num 10010-10013' "L3 must inspect UDP"
 		assert_not_contains "$RULES" 'flow add' "L3 must not use flow offload"
+		assert_not_contains "$RULES" 'tcp dport 443 return' "L3 HTTPS must survive TC attachment loss"
+		assert_contains "$RULES" 'ip daddr { 224.0.0.0/4, 255.255.255.255 } return' "WAN broadcast/multicast exemption"
+		assert_contains "$RULES" 'ip6 daddr ff00::/8 return' "WAN DHCPv6/multicast exemption"
 	done
 done
 
@@ -367,9 +395,99 @@ STOP_COUNT="$(wc -l < "$SANDBOX/restart.log")"
 if restart; then fail "restart accepted failed safe-rule preflight"; fi
 assert_eq "$(wc -l < "$SANDBOX/restart.log")" "$STOP_COUNT" "failed preflight must not stop old daemon"
 MOCK_NFT_ALL_FAIL=0
+printf '%s\n' legacy-token > "$UA2F_RECONCILE_TOKEN_FILE"
+UCI_ttl=999
+if restart; then fail "restart accepted invalid UCI preflight"; fi
+[ -f "$UA2F_RECONCILE_TOKEN_FILE" ] || fail "invalid UCI cancelled the active generation"
+UCI_ttl=0
+restart
+[ ! -e "$UA2F_RECONCILE_TOKEN_FILE" ] || fail "valid restart did not cancel stale reconcile before setup"
 stop_service
 [ ! -e "$SANDBOX/loaded_ua2f_rs.nft" ] || fail "explicit stop must clean up"
 unset -f start stop
+
+# Real procd stop is asynchronous. A replacement must not start until every
+# captured old PID disappears, and a stuck owner must leave dispatch in place.
+(
+	setup_sandbox "restart_async_stop"
+	start_service
+	mkdir "$UA2F_PROC_DIR/4242"
+	printf 'ua2f-core\n' > "$UA2F_PROC_DIR/4242/comm"
+	stop() {
+		stop_service
+		(sleep 0.2; rm "$UA2F_PROC_DIR/4242/comm"; rmdir "$UA2F_PROC_DIR/4242") &
+	}
+	start() {
+		[ ! -d "$UA2F_PROC_DIR/4242" ] || fail "replacement overlaps old queue owner"
+		start_service
+	}
+	restart
+	mkdir "$UA2F_PROC_DIR/4242"
+	printf 'ua2f-core\n' > "$UA2F_PROC_DIR/4242/comm"
+	stop() { stop_service; }
+	start() { fail "must not start while old queue owner is stuck"; }
+	if restart; then fail "restart accepted stuck queue owner"; fi
+	[ -e "$SANDBOX/loaded_ua2f_rs.nft" ] || fail "queue handover timeout removed dispatch"
+	assert_contains "$(cat "$LOG_FILE")" 'refusing overlapping queue owners' "bounded handover timeout"
+)
+
+for disabled_option in enabled handle_fw; do
+	(
+		setup_sandbox "restart_disabled_$disabled_option"
+		start_service
+		eval "UCI_${disabled_option}=0"
+		stop() { stop_service; }
+		start() { start_service; }
+		restart
+		[ ! -e "$UA2F_RUNTIME_NFT" ] || fail "$disabled_option=0 restart retained managed rules"
+		assert_contains "$(cat "$FW4_CHAIN")" 'flow offload @ft' "disabled restart restores fw4"
+	)
+done
+
+# Deterministic interleaving: both writers finish generating before either nft
+# call reads its input. A shared-path implementation reads the other ruleset.
+(
+	setup_sandbox "concurrent_nft_inputs"
+	disable_fw4_offload() { :; }
+	nft() {
+		[ "$1" = -f ] || return 1
+		[ "$2" != "$UA2F_RUNTIME_NFT" ] || fail "nft opened shared runtime path"
+		: > "$SANDBOX/ready-$q_spec"
+		local tries=0
+		while [ ! -f "$SANDBOX/ready-10010" ] || [ ! -f "$SANDBOX/ready-20020" ]; do
+			[ "$tries" -lt 50 ] || return 1
+			sleep 0.1
+			tries=$((tries + 1))
+		done
+		cp "$2" "$SANDBOX/input-$q_spec"
+	}
+	setup_firewall 10010 10010 0 1 none '' br-lan &
+	first=$!
+	setup_firewall 20020 20020 0 1 none '' br-lan &
+	second=$!
+	wait "$first" || fail "first concurrent setup failed"
+	wait "$second" || fail "second concurrent setup failed"
+	assert_contains "$(cat "$SANDBOX/input-10010")" 'queue num 10010' "first input isolated"
+	assert_not_contains "$(cat "$SANDBOX/input-10010")" 'queue num 20020' "first input not replaced"
+	assert_contains "$(cat "$SANDBOX/input-20020")" 'queue num 20020' "second input isolated"
+	assert_eq "$(tail -n 1 "$UA2F_RUNTIME_NFT")" '}' "published runtime file complete"
+	assert_eq "$(find "$SANDBOX/run" -name 'ua2f-rs.nft.*' | wc -l | tr -d ' ')" 0 "no temporary ruleset residue"
+)
+
+setup_sandbox "reply_and_control_exemptions_without_private_bypass"
+UCI_desync_inject=1
+UCI_bypass_intranet=0
+UCI_ttl=64
+UCI_block_quic=1
+start_service
+RULES="$(cat "$SANDBOX/loaded_ua2f_rs.nft")"
+assert_not_contains "$RULES" 'ct direction reply ip saddr' "private reply exemptions honor bypass_intranet=0"
+assert_not_contains "$RULES" 'ct direction reply ip6 saddr' "private IPv6 reply exemptions honor bypass_intranet=0"
+assert_contains "$RULES" 'queue num 10010-10013 bypass' "optional reply injection retains bypass"
+assert_not_contains "$(printf '%s\n' "$RULES" | sed -n '/ct direction original.*queue/p')" ' bypass' "all protected queues remain fail closed"
+MCAST_LINE="$(printf '%s\n' "$RULES" | awk '/ip6 daddr ff00/ {print NR}')"
+QUIC_LINE="$(printf '%s\n' "$RULES" | awk '/udp dport 443 counter drop/ {print NR}')"
+[ "$MCAST_LINE" -lt "$QUIC_LINE" ] || fail "control traffic exemption must precede QUIC block/UDP queue"
 
 # The new argument must survive both hardware and software fallback attempts.
 setup_sandbox "per_packet_fallback"
@@ -380,7 +498,11 @@ setup_firewall 10010 10013 0 1 hardware 'eth0, eth1' br-lan 1 1 0 1
 RULES="$(cat "$SANDBOX/loaded_ua2f_rs.nft")"
 assert_not_contains "$RULES" 'ct direction original ct mark 43 return' "fallback keeps TCP L3 coverage"
 assert_contains "$RULES" 'meta l4proto udp ct direction original counter queue' "fallback keeps UDP L3 coverage"
-assert_not_contains "$RULES" ' bypass' "fallback queues fail closed"
+assert_not_contains "$(printf '%s\n' "$RULES" | sed -n '/ct direction original.*queue/p')" ' bypass' "protected fallback queues fail closed"
+assert_contains "$RULES" 'tcp sport != 22 counter queue num 10010-10013 bypass' "reply injection does not blackhole on missing listener"
+assert_contains "$RULES" 'ct direction reply iifname { "lo", "br-lan", "singtun*", "tun*", "utun*", "Meta" } return' "reply interface exemption"
+assert_contains "$RULES" 'ct direction reply ip saddr {' "reply private IPv4 source exemption"
+assert_contains "$RULES" 'ct direction reply ip6 saddr {' "reply private IPv6 source exemption"
 setup_firewall 10010 10013 1 1 none '' br-lan
 assert_not_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" 'meta l4proto udp ct direction original counter queue' "direct call does not inherit L3 state"
 
@@ -502,6 +624,9 @@ UCI_flow_offload="none"
 if start_service; then
 	fail "start_service should fail when even NFQUEUE postrouting_mangle nft -f fails"
 fi
+if service_started; then
+	fail "rc.common service_started hook swallowed firewall setup failure"
+fi
 [ ! -s "$PROCD_CMD_FILE" ] || fail "procd instance must not start when setup_firewall fails"
 assert_contains "$(cat "$LOG_FILE")" "failed to load ua2f_rs nftables ruleset" "logged fatal nft error"
 
@@ -615,7 +740,7 @@ UCI_bypass_443=1
 start_service
 assert_not_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "tcp dport 443 return" "missing eBPF binary with tcp_win suppresses bypass_443"
 
-# 10e: ebpf_enabled=1 WITH eBPF ELF binary + attached TC program + ttl=64 keeps bypass_443
+# 10e: attached TC must not remove the crash-safe HTTPS L3 fallback.
 setup_sandbox "bypass443_ebpf_ttl"
 printf '\177ELF' > "$UA2F_EBPF_OBJ"
 MOCK_TC_FILTER_OUTPUT='filter protocol all pref 49152 bpf chain 0 handle 0x1 ua2f_tc_fastpath:[42] direct-action id 42 tag 00 jited'
@@ -623,7 +748,12 @@ UCI_ebpf_enabled=1
 UCI_ttl=64
 UCI_bypass_443=1
 start_service
-assert_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "tcp dport 443 return" "active eBPF with ttl=64 keeps bypass_443"
+assert_not_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "tcp dport 443 return" "active eBPF with ttl=64 retains HTTPS fallback"
+reload_fw
+assert_not_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "tcp dport 443 return" "reload with attached TC retains HTTPS fallback"
+[ ! -e "$UA2F_RECONCILE_TOKEN_FILE" ] || fail "start must not launch asynchronous bypass restoration"
+MOCK_TC_FILTER_OUTPUT=""
+assert_not_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "tcp dport 443 return" "TC loss without init cannot expose HTTPS"
 assert_contains "$(cat "$PROCD_CMD_FILE")" "--ebpf $UA2F_EBPF_OBJ" "non-empty eBPF object is passed as --ebpf"
 assert_contains "$(cat "$PROCD_CMD_FILE")" "--ebpf-dir ingress" "non-empty ingress eBPF object is passed to procd"
 
@@ -701,10 +831,9 @@ MOCK_TC_FILTER_OUTPUT='filter protocol all pref 49152 bpf chain 0 handle 0x1 bri
 start_service
 assert_not_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "tcp dport 443 return" "unattached ua2f TC (bridger_input only) must force bypass_443=0"
 assert_not_contains "$(cat "$FW4_CHAIN")" "offload HTTPS" "unattached ua2f TC must not leave an fw4 443 offload rule"
-assert_contains "$(cat "$LOG_FILE")" "not attached on 'br-lan'" "logged failed post-start TC reconcile instead of failing silently"
+[ ! -e "$UA2F_RECONCILE_TOKEN_FILE" ] || fail "unattached TC must not launch bypass restoration"
 
-# 10m: the same configuration with ua2f_tc_fastpath actually attached keeps 443
-# on the eBPF fast path (bypass_443=1).
+# 10m: actual TC attachment also retains HTTPS fallback.
 setup_sandbox "bypass443_tc_attached"
 printf '\177ELF' > "$UA2F_EBPF_OBJ"
 UCI_ebpf_enabled=1
@@ -713,7 +842,7 @@ UCI_ttl=64
 UCI_bypass_443=1
 MOCK_TC_FILTER_OUTPUT='filter protocol all pref 49152 bpf chain 0 handle 0x1 ua2f_tc_fastpath:[42] direct-action not_in_hw id 42 tag 00 jited'
 start_service
-assert_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "tcp dport 443 return" "attached ua2f TC restores bypass_443=1"
+assert_not_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "tcp dport 443 return" "attached ua2f TC retains HTTPS fallback"
 assert_not_contains "$(cat "$LOG_FILE")" "not attached on 'br-lan'" "attached TC does not log a reconcile warning"
 
 # 10n: pure UA mode (has_l3_l4=0) keeps the default bypass_443=1 performance path
@@ -731,7 +860,7 @@ start_service
 assert_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "tcp dport 443 return" "pure UA mode keeps bypass_443=1 without a TC program"
 assert_contains "$(cat "$FW4_CHAIN")" "offload HTTPS" "pure UA mode keeps fw4 HTTPS offload"
 
-# 10o: a late TC attach is reconciled back to bypass_443=1 by reloading the fw.
+# 10o: even a manually invoked legacy reconciliation cannot restore bypass.
 setup_sandbox "reconcile_restores_bypass443"
 printf '\177ELF' > "$UA2F_EBPF_OBJ"
 UCI_ttl=64
@@ -742,8 +871,8 @@ assert_not_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "tcp dport 443 return
 assert_not_contains "$(cat "$FW4_CHAIN")" "offload HTTPS" "initial start without TC keeps fw4 HTTPS off NFQUEUE bypass"
 MOCK_TC_FILTER_OUTPUT='filter protocol all pref 49152 bpf chain 0 handle 0x1 ua2f_tc_fastpath:[42] direct-action id 42 jited'
 reconcile_ebpf_firewall "br-lan"
-assert_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "tcp dport 443 return" "reconcile after attach restores bypass_443=1"
-assert_contains "$(cat "$LOG_FILE")" "restoring bypass_443" "logged eBPF TC attach reconciliation"
+assert_not_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "tcp dport 443 return" "reconcile after attach retains HTTPS fallback"
+assert_contains "$(cat "$LOG_FILE")" "refreshing protected firewall" "logged safe TC attach reconciliation"
 
 # 10p: stop_service must kill a pending reconcile child and invalidate its
 # generation before cleanup, so a late sleep cannot resurrect the firewall.
@@ -755,6 +884,9 @@ MOCK_TC_FILTER_OUTPUT='filter protocol all pref 49152 bpf chain 0 handle 0x1 bri
 UA2F_RECONCILE_SYNC=0
 UA2F_RECONCILE_DELAY=30
 start_service
+# Simulate a pending child left by the previous plugin version on upgrade.
+printf '%s\n' legacy-generation > "$UA2F_RECONCILE_TOKEN_FILE"
+( reconcile_background_child br-lan legacy-generation ) </dev/null >/dev/null 2>&1 &
 WAIT_LOOPS=0
 while [ ! -s "$UA2F_RECONCILE_PID_FILE" ] && [ "$WAIT_LOOPS" -lt 50 ]; do
 	WAIT_LOOPS=$((WAIT_LOOPS + 1))
@@ -1052,9 +1184,9 @@ printf 'ua2f-core\n' > "$UA2F_PROC_DIR/4242/comm"
 printf 'link_type:\ttcx\nifindex:\t11\nattach_type:\t46 (ingress)\n' > "$UA2F_PROC_DIR/4242/fdinfo/10"
 ebpf_tc_attached "br-lan" || fail "TCX ingress link in ua2f-core fdinfo must count as attached"
 reconcile_ebpf_firewall "br-lan" || fail "reconcile must succeed once the TCX ingress link appears"
-assert_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "tcp dport 443 return" "TCX ingress link restores bypass_443=1"
-assert_contains "$(cat "$FW4_CHAIN")" "offload HTTPS" "TCX ingress link restores fw4 HTTPS offload"
-assert_contains "$(cat "$LOG_FILE")" "restoring bypass_443" "logged TCX attach reconciliation"
+assert_not_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "tcp dport 443 return" "TCX ingress link retains HTTPS fallback"
+assert_not_contains "$(cat "$FW4_CHAIN")" "offload HTTPS" "TCX link cannot offload HTTPS with window rewriting"
+assert_contains "$(cat "$LOG_FILE")" "refreshing protected firewall" "logged TCX attach reconciliation"
 
 # Bare attach_type 46 (without the "(ingress)" suffix) must also be accepted.
 printf 'link_type:\ttcx\nifindex:\t11\nattach_type:\t46\n' > "$UA2F_PROC_DIR/4242/fdinfo/10"
@@ -1078,7 +1210,7 @@ fi
 start_service
 assert_not_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "tcp dport 443 return" "TCX egress link must force bypass_443=0"
 assert_not_contains "$(cat "$FW4_CHAIN")" "offload HTTPS" "TCX egress link must not leave an fw4 443 offload rule"
-assert_contains "$(cat "$LOG_FILE")" "not attached on 'br-lan'" "logged failed reconcile for TCX egress link"
+[ ! -e "$UA2F_RECONCILE_TOKEN_FILE" ] || fail "egress TC must not launch bypass restoration"
 
 # A TCX link on a different ifindex must not satisfy this interface.
 setup_sandbox "tcx_ifindex_mismatch"
@@ -1098,7 +1230,7 @@ fi
 start_service
 assert_not_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "tcp dport 443 return" "TCX ifindex mismatch must force bypass_443=0"
 assert_not_contains "$(cat "$FW4_CHAIN")" "offload HTTPS" "TCX ifindex mismatch must not leave an fw4 443 offload rule"
-assert_contains "$(cat "$LOG_FILE")" "not attached on 'br-lan'" "logged failed reconcile for TCX ifindex mismatch"
+[ ! -e "$UA2F_RECONCILE_TOKEN_FILE" ] || fail "mismatched TC must not launch bypass restoration"
 
 # --- Test 18: hot restart must ignore the old PID's TCX/tc attachment ---
 # Old PID 10242 still holds a TCX ingress link while the new instance starts.
@@ -1126,12 +1258,12 @@ UA2F_RECONCILE_TRIES=2
 export UA2F_RECONCILE_TRIES
 start_service
 assert_not_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "tcp dport 443 return" "hot restart with only old PID TCX must start fail-closed"
-assert_contains "$(cat "$LOG_FILE")" "not attached on 'br-lan'" "hot restart timeout must log the missing new TCX link"
+[ ! -e "$UA2F_RECONCILE_TOKEN_FILE" ] || fail "old TC must not launch bypass restoration"
 
 # Prove the reconcile timeout fallback: first simulate a leaked bypass_443=1
 # (unexcluded probe sees the old TCX link), then time out and force fail-closed.
 apply_uci_firewall 0
-assert_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "tcp dport 443 return" "old TCX link can be seen by a non-excluding probe"
+assert_not_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "tcp dport 443 return" "old TCX link cannot reopen HTTPS fallback"
 reconcile_ebpf_firewall "br-lan" "" "10242" || true
 assert_not_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "tcp dport 443 return" "reconcile timeout must fall back to bypass_443=0 while old PID lives"
 
@@ -1142,8 +1274,8 @@ printf 'link_type:\ttcx\nifindex:\t11\nattach_type:\t46 (ingress)\n' > "$UA2F_PR
 assert_eq "$(list_ua2f_core_pids)" "10242 11972" "list_ua2f_core_pids reports both hot-restart PIDs"
 ebpf_tcx_link_attached "br-lan" "10242" || fail "new PID 11972 TCX link must be detected despite old PID exclusion"
 reconcile_ebpf_firewall "br-lan" "" "10242" || fail "reconcile must succeed for new PID 11972 TCX attach"
-assert_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "tcp dport 443 return" "new PID 11972 TCX attach restores bypass_443=1"
-assert_contains "$(cat "$LOG_FILE")" "restoring bypass_443" "logged hot-restart TCX attach reconciliation"
+assert_not_contains "$(cat "$SANDBOX/loaded_ua2f_rs.nft")" "tcp dport 443 return" "new PID TCX attachment retains HTTPS fallback"
+assert_contains "$(cat "$LOG_FILE")" "refreshing protected firewall" "logged safe hot-restart TCX reconciliation"
 
 # Legacy tc attachment only counts once every excluded old PID has exited.
 rm -rf "$UA2F_PROC_DIR/10242" "$UA2F_PROC_DIR/11972"
@@ -1245,5 +1377,16 @@ END {
 	printf "[test_openwrt_init] LuCI i18n: %d source strings all translated\n", total
 }
 ' "$POT_FILE" "$PO_FILE" "$JS_VIEW" || fail "LuCI i18n completeness check failed"
+
+# --- Test 20: ImmortalWrt bridge fw4 flow_offload is removed and restored on stop ---
+setup_sandbox "bridge_fw4_offload"
+MOCK_BRIDGE_FW4_OFFLOAD=1
+reset_fw4_chain
+assert_contains "$(cat "$BRIDGE_FW4_CHAIN")" 'flow add @fb' "bridge fw4 flow_offload present before start"
+start_service
+assert_not_contains "$(cat "$BRIDGE_FW4_CHAIN")" 'flow add @fb' "bridge fw4 flow_offload removed to protect IPv6 NFQUEUE"
+[ -f "$UA2F_FW4_PATCHED_FLAG" ] || fail "bridge fw4 patch must set fw4_patched flag"
+stop_service
+assert_contains "$(cat "$BRIDGE_FW4_CHAIN")" 'flow add @fb' "stop restores bridge fw4 flow_offload via fw4 reload"
 
 echo "[test_openwrt_init] all init & hotplug assertions passed"

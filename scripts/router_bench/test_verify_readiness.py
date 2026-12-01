@@ -2,7 +2,7 @@
 """No router access: exercise the readiness probe with deterministic replies."""
 import unittest
 
-from verify_router import wait_core_ready
+from verify_router import read_queue_config, wait_core_ready
 
 
 class ReadinessTests(unittest.TestCase):
@@ -47,6 +47,25 @@ class ReadinessTests(unittest.TestCase):
             return '10010 43'
         self.assertEqual(wait_core_ready(remote, [], 0, 1, 10010, attempts=1, delay=0), '43')
 
+    def test_custom_ua_equal_to_ebpf_flag_does_not_enable_ebpf(self):
+        def remote(cmd):
+            if cmd.startswith('pidof'):
+                return '43'
+            if '/cmdline' in cmd:
+                return '\0'.join(['/usr/bin/ua2f-core', '-f', '--ebpf', '-q', '10010'])
+            return '10010 43'
+        self.assertEqual(wait_core_ready(remote, [], 0, 1, 10010, attempts=1, delay=0), '43')
+
+    def test_mixed_old_and_new_pids_are_not_ready(self):
+        pids = iter(['42 43', '43'])
+        def remote(cmd):
+            if cmd.startswith('pidof'):
+                return next(pids)
+            if '/cmdline' in cmd:
+                return '\0'.join(['/usr/bin/ua2f-core', '-q', '10010'])
+            return '10010 43'
+        self.assertEqual(wait_core_ready(remote, ['42'], 0, 1, 10010, attempts=2, delay=0), '43')
+
     def test_exiting_process_without_cmdline_is_not_ready(self):
         def remote(cmd):
             if cmd.startswith('pidof'):
@@ -56,6 +75,16 @@ class ReadinessTests(unittest.TestCase):
             return '10010 43'
         with self.assertRaises(AssertionError):
             wait_core_ready(remote, [], 0, 1, 10010, attempts=1, delay=0)
+
+    def test_empty_or_invalid_queue_config_is_a_clear_validation_error(self):
+        for value in ['', 'abc', '-1', '04', '99999999999']:
+            with self.subTest(value=value), self.assertRaisesRegex(AssertionError, 'invalid UCI'):
+                read_queue_config(lambda cmd: value)
+
+    def test_queue_config_defaults_and_range(self):
+        self.assertEqual(read_queue_config(lambda cmd: '4' if '.queues ' in cmd else '10010'), (4, 10010))
+        with self.assertRaisesRegex(AssertionError, 'range'):
+            read_queue_config(lambda cmd: '4' if '.queues ' in cmd else '65534')
 
 
 if __name__ == '__main__':

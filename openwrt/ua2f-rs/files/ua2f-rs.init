@@ -14,7 +14,6 @@ FW4_PATCHED_FLAG="${UA2F_FW4_PATCHED_FLAG:-/var/run/ua2f-rs.fw4_patched}"
 SYSFS_NET_ROOT="${UA2F_SYSFS_NET:-/sys/class/net}"
 RECONCILE_PID_FILE="${UA2F_RECONCILE_PID_FILE:-/var/run/ua2f-rs.reconcile.pid}"
 RECONCILE_TOKEN_FILE="${UA2F_RECONCILE_TOKEN_FILE:-/var/run/ua2f-rs.reconcile.token}"
-RECONCILE_SEQ=0
 
 log_msg() {
 	local level="$1"
@@ -373,6 +372,32 @@ disable_fw4_offload() {
 	return 0
 }
 
+# ImmortalWrt fw4 creates `table bridge fw4` (`chain flow_offload`) when
+# flow_offloading=1, activating `nf_conntrack_bridge` on br-lan. On Linux 6.18
+# kernels, `nf_conntrack_bridge` causes `__nf_queue()` to drop forwarded IPv6
+# packets entering inet NFQUEUE from the bridge (id_sequence stays 0 even with
+# bypass). Removing bridge `flow add/offload @fb` rules releases
+# `nf_conntrack_bridge` while preserving L3 LAN<->WAN `inet fw4` flowtable ft.
+disable_bridge_fw4_offload() {
+	local br_handles br_handle changed=0
+	br_handles="$(nft -a list chain bridge fw4 flow_offload 2>/dev/null | awk '/flow (add|offload) @/ {print $NF}')"
+	[ -n "$br_handles" ] || return 0
+
+	for br_handle in $br_handles; do
+		if nft delete rule bridge fw4 flow_offload handle "$br_handle" 2>/dev/null; then
+			changed=1
+		else
+			log_msg warn "failed to remove bridge fw4 flow_offload rule (handle ${br_handle}); IPv6 NFQUEUE on bridge may be disrupted"
+		fi
+	done
+
+	if [ "$changed" -eq 1 ]; then
+		touch "$FW4_PATCHED_FLAG"
+		log_msg info "disabled bridge fw4 flow_offload to prevent nf_conntrack_bridge from dropping IPv6 NFQUEUE traffic"
+	fi
+	return 0
+}
+
 cleanup_firewall() {
 	nft delete table inet ua2f_rs 2>/dev/null || true
 	rm -f "$RUNTIME_NFT"
@@ -438,11 +463,18 @@ write_runtime_nft() {
 		echo "    meta l4proto tcp ct direction original meta mark 0x2002e meta mark set 0 counter return"
 		echo ""
 		if [ "$desync_inject" = "1" ]; then
+			# Reply inspection is optional injection, not UA protection. Respect
+			# the original flow's interface and private-destination exemptions.
+			echo "    ct direction reply iifname { \"lo\", \"${lan_iface}\", \"singtun*\", \"tun*\", \"utun*\", \"Meta\" } return"
+			if [ "$bypass_intranet" = "1" ]; then
+				echo "    ct direction reply ip saddr { 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16 } return"
+				echo "    ct direction reply ip6 saddr { ::1/128, fc00::/7, fe80::/10 } return"
+			fi
 			echo "    # Dispatch reply-direction TCP SYN-ACKs to ua2f-core for low-TTL desync injection"
 			if [ "$desync_inject_skip_443" = "1" ]; then
-				echo "    oifname \"${lan_iface}\" fib saddr type != local fib daddr type != local meta l4proto tcp ct direction reply tcp flags & (syn | ack) == (syn | ack) tcp sport != { 22, 443 } counter queue num ${q_spec}"
+				echo "    oifname \"${lan_iface}\" fib saddr type != local fib daddr type != local meta l4proto tcp ct direction reply tcp flags & (syn | ack) == (syn | ack) tcp sport != { 22, 443 } counter queue num ${q_spec} bypass"
 			else
-				echo "    oifname \"${lan_iface}\" fib saddr type != local fib daddr type != local meta l4proto tcp ct direction reply tcp flags & (syn | ack) == (syn | ack) tcp sport != 22 counter queue num ${q_spec}"
+				echo "    oifname \"${lan_iface}\" fib saddr type != local fib daddr type != local meta l4proto tcp ct direction reply tcp flags & (syn | ack) == (syn | ack) tcp sport != 22 counter queue num ${q_spec} bypass"
 			fi
 			echo ""
 		fi
@@ -456,6 +488,10 @@ write_runtime_nft() {
 			echo "    ip daddr { 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16 } return"
 			echo "    ip6 daddr { ::1/128, fc00::/7, fe80::/10 } return"
 		fi
+		# WAN address acquisition and multicast control must not depend on the
+		# listener, even when private-address bypass is disabled.
+		echo "    ip daddr { 224.0.0.0/4, 255.255.255.255 } return"
+		echo "    ip6 daddr ff00::/8 return"
 		[ "$block_quic" = "1" ] && echo "    meta l4proto udp udp dport 443 counter drop"
 		echo ""
 		# No queue bypass: an absent listener must drop, not leak an original UA.
@@ -468,7 +504,7 @@ write_runtime_nft() {
 	} > "$RUNTIME_NFT"
 }
 
-setup_firewall() {
+setup_firewall() (
 	local q_start="$1"
 	local q_end="$2"
 	local bypass_443="$3"
@@ -498,6 +534,11 @@ setup_firewall() {
 		fi
 	fi
 
+	# Each invocation loads its own ruleset, not a shared file another reload
+	# can truncate/replace between generation and nft opening it.
+	local runtime_target="$RUNTIME_NFT"
+	RUNTIME_NFT="$(mktemp "${runtime_target}.XXXXXX")" || return 1
+	trap 'rm -f "$RUNTIME_NFT"' EXIT
 	local use_own_ft=0
 	local want_hw_flag=0
 
@@ -525,6 +566,8 @@ setup_firewall() {
 			;;
 	esac
 
+	disable_bridge_fw4_offload
+
 	local dev_csv=""
 	if [ "$use_own_ft" -eq 1 ]; then
 		if [ -n "$flow_devices" ]; then
@@ -538,32 +581,35 @@ setup_firewall() {
 	local q_spec="$q_start"
 	[ "$q_end" -gt "$q_start" ] && q_spec="${q_start}-${q_end}"
 
-	write_runtime_nft "$q_spec" "$bypass_443" "$bypass_intranet" "$lan_iface" "$use_own_ft" "$want_hw_flag" "$dev_csv" "$block_quic" "$desync_inject" "$desync_inject_skip_443" "$per_packet_l3"
+	write_runtime_nft "$q_spec" "$bypass_443" "$bypass_intranet" "$lan_iface" "$use_own_ft" "$want_hw_flag" "$dev_csv" "$block_quic" "$desync_inject" "$desync_inject_skip_443" "$per_packet_l3" || return 1
 
 	local nft_err=""
 	if nft_err="$(nft -f "$RUNTIME_NFT" 2>&1)"; then
+		mv -f "$RUNTIME_NFT" "$runtime_target" || return 1
 		return 0
 	fi
 
 	if [ "$use_own_ft" -eq 1 ] && [ "$want_hw_flag" -eq 1 ]; then
 		log_msg warn "hardware flowtable offload failed (${nft_err}); retrying with software flowtable"
-		write_runtime_nft "$q_spec" "$bypass_443" "$bypass_intranet" "$lan_iface" 1 0 "$dev_csv" "$block_quic" "$desync_inject" "$desync_inject_skip_443" "$per_packet_l3"
+		write_runtime_nft "$q_spec" "$bypass_443" "$bypass_intranet" "$lan_iface" 1 0 "$dev_csv" "$block_quic" "$desync_inject" "$desync_inject_skip_443" "$per_packet_l3" || return 1
 		if nft_err="$(nft -f "$RUNTIME_NFT" 2>&1)"; then
+			mv -f "$RUNTIME_NFT" "$runtime_target" || return 1
 			return 0
 		fi
 	fi
 
 	if [ "$use_own_ft" -eq 1 ]; then
 		log_msg warn "software flowtable setup failed (${nft_err}); falling back to NFQUEUE-only ruleset"
-		write_runtime_nft "$q_spec" "$bypass_443" "$bypass_intranet" "$lan_iface" 0 0 "" "$block_quic" "$desync_inject" "$desync_inject_skip_443" "$per_packet_l3"
+		write_runtime_nft "$q_spec" "$bypass_443" "$bypass_intranet" "$lan_iface" 0 0 "" "$block_quic" "$desync_inject" "$desync_inject_skip_443" "$per_packet_l3" || return 1
 		if nft_err="$(nft -f "$RUNTIME_NFT" 2>&1)"; then
+			mv -f "$RUNTIME_NFT" "$runtime_target" || return 1
 			return 0
 		fi
 	fi
 
 	log_msg err "failed to load ua2f_rs nftables ruleset: ${nft_err}"
 	return 1
-}
+)
 
 read_and_validate_core_uci() {
 	config_get queues main queues 4
@@ -639,12 +685,11 @@ read_and_validate_core_uci() {
 }
 
 apply_uci_firewall() {
-	local force_ebpf_inactive="${1:-0}"
 	local queues queue_start queue_end lan_iface bypass_443 bypass_intranet flow_offload flow_devices
 	local ebpf_enabled ebpf_dir ttl ipid_zero tcp_ts_clear tcp_win block_quic
 	local desync_reorder desync_reorder_bytes desync_reorder_packets desync_inject desync_inject_ttl desync_ports
 	local bypass_443_orig desync_inject_skip_443=0
-	local has_l3_l4=0 ebpf_active=0 per_packet_l3=0
+	local has_l3_l4=0 per_packet_l3=0
 	read_and_validate_core_uci || return 1
 
 	config_get_bool bypass_443 main bypass_443 1
@@ -668,23 +713,12 @@ apply_uci_firewall() {
 	if [ "$tcp_win" -gt 0 ]; then
 		has_l3_l4=1
 	fi
-	if [ "$force_ebpf_inactive" != "1" ] &&
-		[ "$ebpf_enabled" -eq 1 ] && [ "$ebpf_dir" = "ingress" ] && [ -s "$EBPF_OBJ" ]; then
-		# Fail closed: only keep bypass_443 when the TC program is provably
-		# attached. Otherwise ua2f-core is (or will fall back to) pure NFQUEUE,
-		# and letting TCP/443 bypass NFQUEUE would silently skip L3/L4 rewrite.
-		if ebpf_tc_attached "$lan_iface"; then
-			ebpf_active=1
-		fi
-	fi
-
 	if [ "$bypass_443" = "1" ]; then
-		# Timestamp option parsing is owned by NFQUEUE, including HTTPS SYNs.
-		if [ "$tcp_ts_clear" -eq 1 ]; then
+		# TCX disappears on crash; procd respawns only the binary, not init.
+		# HTTPS rewriting must never depend solely on that ephemeral link.
+		if [ "$has_l3_l4" -eq 1 ]; then
 			bypass_443=0
 		elif [ "$desync_reorder" -eq 1 ] && desync_ports_includes_443 "$desync_ports"; then
-			bypass_443=0
-		elif [ "$ebpf_active" -eq 0 ] && [ "$has_l3_l4" -eq 1 ]; then
 			bypass_443=0
 		fi
 	fi
@@ -759,11 +793,8 @@ wait_ebpf_tc_attached() {
 	return 1
 }
 
-# Post-start reconciliation: ua2f-core was just queued by procd, so the TC
-# classifier may not be attached yet when apply_uci_firewall() runs. Poll for a
-# short window; if it attaches, reload the firewall to restore bypass_443=1
-# (443 then flows through eBPF). If it never attaches, keep the safe
-# bypass_443=0 NFQUEUE path and warn instead of silently dropping L3/L4 rewriting.
+# Legacy diagnostic entrypoint, retained for sourced-script callers. New starts
+# no longer spawn reconcile children or relax HTTPS protection after TC attach.
 reconcile_ebpf_firewall() {
 	local lan_iface="$1"
 	local token="${2:-}"
@@ -787,14 +818,14 @@ reconcile_ebpf_firewall() {
 		if [ -n "$token" ] && ! reconcile_token_valid "$token"; then
 			return 0
 		fi
-		apply_uci_firewall 1 || log_msg warn "failed to enforce fail-closed firewall after eBPF reconcile timeout"
+		apply_uci_firewall || log_msg warn "failed to enforce fail-closed firewall after eBPF reconcile timeout"
 		return 1
 	fi
 	# Re-check the generation immediately before the side effect.
 	if [ -n "$token" ] && ! reconcile_token_valid "$token"; then
 		return 0
 	fi
-	log_msg info "eBPF TC program attached on '${lan_iface}'; restoring bypass_443"
+	log_msg info "eBPF TC program attached on '${lan_iface}'; refreshing protected firewall"
 	reload_fw
 }
 
@@ -822,6 +853,9 @@ reconcile_background_child() {
 }
 
 start_service() {
+	# rc.common's rc_procd wrapper discards start_service's return value.
+	# service_started must propagate it after procd_close_service completes.
+	UA2F_START_RC=1
 	config_load ua2f_rs
 
 	# A new start invalidates any reconcile child left over from a previous
@@ -832,16 +866,11 @@ start_service() {
 	local bypass_intranet
 	local ttl ipid_zero tcp_ts_clear tcp_win block_quic
 	local desync_reorder desync_reorder_bytes desync_reorder_packets desync_inject desync_inject_ttl desync_ports
-	local has_l3_l4=0 bypass_443_orig=0 reconcile_token=""
-	local old_pids=""
-
-	# Remember the previous daemon generation before the new instance starts.
-	# Its TCX links / legacy tc filter must never be credited to the new PID.
-	old_pids="$(list_ua2f_core_pids)"
 
 	config_get_bool enabled main enabled 0
 	if [ "$enabled" -ne 1 ]; then
 		cleanup_firewall
+		UA2F_START_RC=0
 		return 0
 	fi
 
@@ -851,22 +880,8 @@ start_service() {
 	config_get_bool handle_fw main handle_fw 1
 	config_get_bool verbose main verbose 0
 
-	[ "$ttl" -gt 0 ] && has_l3_l4=1
-	[ "$ipid_zero" -eq 1 ] && has_l3_l4=1
-	[ "$tcp_ts_clear" -eq 1 ] && has_l3_l4=1
-	[ "$tcp_win" -gt 0 ] && has_l3_l4=1
-	config_get_bool bypass_443_orig main bypass_443 1
-
 	if [ "$handle_fw" -eq 1 ]; then
-		# On a hot restart the old TCX link is still visible while the new
-		# instance has not attached yet. Force fail-closed for the first pass so
-		# there is never an 11s window with bypass_443=1 but no eBPF fast path.
-		if [ "$ebpf_enabled" -eq 1 ] && [ "$ebpf_dir" = "ingress" ] &&
-			[ -s "$EBPF_OBJ" ] && [ "$has_l3_l4" -eq 1 ]; then
-			apply_uci_firewall 1 || return 1
-		else
-			apply_uci_firewall 0 || return 1
-		fi
+		apply_uci_firewall || return 1
 	else
 		cleanup_firewall
 	fi
@@ -914,21 +929,13 @@ start_service() {
 	procd_set_param stderr 1
 	procd_close_instance
 
-	# At boot apply_uci_firewall() runs before ua2f-core has loaded the TC
-	# classifier, so it deliberately keeps bypass_443=0. Reconcile shortly after
-	# procd starts the daemon: restore bypass_443=1 if (and only if) the TC
-	# program is actually attached, otherwise keep the safe NFQUEUE path.
-	if [ "$handle_fw" -eq 1 ] && [ "$ebpf_enabled" -eq 1 ] && [ "$ebpf_dir" = "ingress" ] &&
-		[ -s "$EBPF_OBJ" ] && [ "$has_l3_l4" -eq 1 ] && [ "$bypass_443_orig" -eq 1 ]; then
-		RECONCILE_SEQ=$((RECONCILE_SEQ + 1))
-		reconcile_token="ua2f-rs.$$.${RECONCILE_SEQ}.$(date +%s 2>/dev/null || echo 0)"
-		printf '%s\n' "$reconcile_token" > "$RECONCILE_TOKEN_FILE"
-		if [ "${UA2F_RECONCILE_SYNC:-0}" = "1" ]; then
-			reconcile_ebpf_firewall "$lan_iface" "" "$old_pids" || true
-		else
-			( reconcile_background_child "$lan_iface" "$reconcile_token" "$old_pids" ) </dev/null >/dev/null 2>&1 &
-		fi
-	fi
+	# No asynchronous bypass restoration: a later crash may remove TC without
+	# invoking init again. The protected dispatch remains valid in both states.
+	UA2F_START_RC=0
+}
+
+service_started() {
+	return "${UA2F_START_RC:-1}"
 }
 
 reload_fw() {
@@ -955,22 +962,50 @@ stop_service() {
 
 restart() {
 	local UA2F_RESTARTING=1
-	local enabled handle_fw rc=0
+	local enabled handle_fw rc=0 old_pids=""
 	config_load ua2f_rs
 	config_get_bool enabled main enabled 0
 	config_get_bool handle_fw main handle_fw 1
 	if [ "$enabled" -eq 1 ] && [ "$handle_fw" -eq 1 ]; then
+		( read_and_validate_core_uci ) || return 1
+		cancel_reconcile
 		# Install the safe path BEFORE the old TC/core is stopped. Failure must
 		# leave the old daemon and dispatch intact, not open a restart gap.
-		apply_uci_firewall 1 || return 1
+		apply_uci_firewall || return 1
 	else
 		UA2F_RESTARTING=0
 	fi
+	old_pids="$(list_ua2f_core_pids)"
 	trap '' TERM
-	stop "$@"
+	stop "$@" || rc=$?
 	trap - TERM
+	[ "$rc" -eq 0 ] || return "$rc"
+	wait_old_core_exit "$old_pids" || return 1
 	start "$@" || rc=$?
 	return "$rc"
+}
+
+# procd stop may return before the old process releases its queue sockets.
+# Never start a competing owner or remove dispatch when this wait times out.
+wait_old_core_exit() {
+	local old_pids="$1" pid alive attempt=0 step=10
+	local proc_root="${UA2F_PROC_DIR:-/proc}"
+	# Some OpenWrt BusyBox builds disable fractional sleep. usleep is optional;
+	# count tenths so the integer-sleep fallback stays bounded at three seconds.
+	command -v usleep >/dev/null 2>&1 && step=1
+	while :; do
+		alive=0
+		for pid in $old_pids; do
+			[ ! -d "$proc_root/$pid" ] || alive=1
+		done
+		[ "$alive" -eq 1 ] || return 0
+		if [ "$attempt" -ge 30 ]; then
+			log_msg err "previous ua2f-core generation did not exit; refusing overlapping queue owners"
+			return 1
+		fi
+		if [ "$step" -eq 1 ]; then usleep 100000; else sleep 1; fi
+		attempt=$((attempt + step))
+	done
 }
 
 reload_service() {
