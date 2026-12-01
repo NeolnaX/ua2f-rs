@@ -28,7 +28,7 @@ bash -n "$SCRIPT_DIR/build.sh"
 bash -n "$SCRIPT_DIR/run_router_bench.sh"
 bash -n "$SCRIPT_DIR/selftest.sh"
 bash "$SCRIPT_DIR/test_lifecycle.sh"
-python3 "$SCRIPT_DIR/test_verify_readiness.py"
+PYTHONDONTWRITEBYTECODE=1 python3 "$SCRIPT_DIR/test_verify_readiness.py"
 PYTHONDONTWRITEBYTECODE=1 python3 -c "import ast, pathlib, sys; ast.parse(pathlib.Path(sys.argv[1]).read_text(encoding='utf-8'))" "$SCRIPT_DIR/render_report.py"
 # Also test run_router_bench.sh --dry-run (never touches router)
 "$SCRIPT_DIR/run_router_bench.sh" --dry-run --modes all >/dev/null
@@ -225,8 +225,8 @@ print("    OK: render_report.py calc-cpu, parse-logs, and render verified")
 PY_REP
 
 # Verify zero target/ or ELF binaries inside scripts/router_bench/
-if [ -d "$SCRIPT_DIR/target" ] || [ -d "$SCRIPT_DIR/bench_srv/target" ] || [ -d "$SCRIPT_DIR/bench_cli/target" ]; then
-    echo "error: found target/ directory inside scripts/router_bench/!" >&2
+if [ -d "$SCRIPT_DIR/target" ] || [ -d "$SCRIPT_DIR/bench_srv/target" ] || [ -d "$SCRIPT_DIR/bench_cli/target" ] || [ -d "$SCRIPT_DIR/__pycache__" ]; then
+    echo "error: found target/ or __pycache__/ directory inside scripts/router_bench/!" >&2
     exit 1
 fi
 

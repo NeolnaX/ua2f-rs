@@ -262,6 +262,11 @@ fn handle_ipv6(
     if load_len < ETH_HDR_LEN + 40 {
         return TC_ACT_OK;
     }
+    // Match the managed firewall's unconditional multicast exemption, even
+    // when bypass_intranet=0. A later nft return cannot undo a TC mutation.
+    if pkt_at(&sc.pkt, ETH_HDR_LEN + 24) == 0xff {
+        return TC_ACT_OK;
+    }
     if pcfg.bypass_intranet != 0 && is_intranet_ipv6(&sc.pkt) {
         return TC_ACT_OK;
     }
@@ -445,6 +450,16 @@ fn try_ua2f_tc_fastpath(ctx: &TcContext) -> Result<i32, i64> {
             as usize;
     let ihl = (((ver_ihl & 0x0f) as usize) * 4) & 0x3c;
     if ihl < 20 {
+        return Ok(TC_ACT_OK);
+    }
+
+    let dst0 = pkt_at(&sc.pkt, ETH_HDR_LEN + 16);
+    if (dst0 & 0xf0) == 0xe0
+        || (dst0 == 255
+            && pkt_at(&sc.pkt, ETH_HDR_LEN + 17) == 255
+            && pkt_at(&sc.pkt, ETH_HDR_LEN + 18) == 255
+            && pkt_at(&sc.pkt, ETH_HDR_LEN + 19) == 255)
+    {
         return Ok(TC_ACT_OK);
     }
 
