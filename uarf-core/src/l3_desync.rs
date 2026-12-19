@@ -1394,12 +1394,16 @@ mod tests {
         let inj = RawInjector {
             fd4: None,
             fd6: None,
+            mark4: Cell::new(DESYNC_INJECT_SO_MARK),
+            mark6: Cell::new(DESYNC_INJECT_SO_MARK),
         };
         assert!(!inj.supports(false));
         assert!(!inj.supports(true));
         let err4 = inj.send_packet(&[0u8; 40], false, [0u8; 16]).unwrap_err();
         assert_eq!(err4.kind(), io::ErrorKind::NotConnected);
-        let err6 = inj.send_packet(&[0u8; 60], true, [0u8; 16]).unwrap_err();
+        let err6 = inj
+            .send_packet_marked(&[0u8; 60], true, [0u8; 16], 0x2000_0000)
+            .unwrap_err();
         assert_eq!(err6.kind(), io::ErrorKind::NotConnected);
     }
 
