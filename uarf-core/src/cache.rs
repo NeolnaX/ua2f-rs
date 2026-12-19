@@ -5,7 +5,10 @@ use std::time::{Duration, Instant};
 use crate::tcp_stream::TcpStream;
 
 const SESSION_SHARDS: usize = 16;
-const SESSION_IDLE_TTL: Duration = Duration::from_secs(300);
+// Conntrack DESTROY events reclaim closed flows in O(1); keep the fallback idle TTL
+// at 60 minutes so long-lived game launcher / anti-cheat / chat Keep-Alive sockets
+// (e.g. Valorant / Riot Client / WeGame) are never evicted mid-match.
+const SESSION_IDLE_TTL: Duration = Duration::from_secs(3600);
 
 pub struct SessionEntry {
     pub dfa: TcpStream,
