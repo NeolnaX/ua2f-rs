@@ -8,6 +8,7 @@ mod netlink;
 mod packet;
 #[cfg(test)]
 mod regression_tests;
+mod stats_export;
 mod tcp_stream;
 
 use std::env;
@@ -37,11 +38,20 @@ use crate::l3_desync::{
 };
 use crate::netlink::{retry_queue_busy, ConntrackDestroyListener, NfqSocket, MAX_PACKET_COPY};
 use crate::packet::{parse_ip_packet, parse_tcp_from_ip, udp_dst_port, TCP_RST};
+use crate::stats_export::{
+    render_stats_json, write_stats_atomic, EbpfSnapshot, NfqSnapshot, StatsMeta, UaSampleTable,
+    MAX_UA_SAMPLE_LEN,
+};
 
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
+static FLUSH_STATS: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn handle_signal(_sig: libc::c_int) {
     SHUTDOWN.store(true, Ordering::SeqCst);
+}
+
+extern "C" fn handle_usr1(_sig: libc::c_int) {
+    FLUSH_STATS.store(true, Ordering::Relaxed);
 }
 
 struct RuntimeStats {
@@ -185,6 +195,8 @@ struct Config {
     ebpf_iface: Option<String>,
     ebpf_dir: String,
     preserve_mark_mask: u32,
+    stats_file: Option<String>,
+    stats_interval: u64,
     pkt_cfg: PacketConfig,
 }
 
@@ -199,6 +211,8 @@ fn parse_args() -> Config {
         ebpf_iface: None,
         ebpf_dir: "ingress".to_string(),
         preserve_mark_mask: 0,
+        stats_file: None,
+        stats_interval: 2,
         pkt_cfg: PacketConfig {
             bypass_intranet: 1,
             desync_reorder_bytes: 1500,
@@ -304,6 +318,16 @@ fn parse_args() -> Config {
                 }
                 i += 2;
             }
+            "--stats-file" if i + 1 < args.len() => {
+                if !args[i + 1].is_empty() {
+                    cfg.stats_file = Some(args[i + 1].clone());
+                }
+                i += 2;
+            }
+            "--stats-interval" if i + 1 < args.len() => {
+                cfg.stats_interval = args[i + 1].parse::<u64>().unwrap_or(2).clamp(1, 60);
+                i += 2;
+            }
             "-v" | "--verbose" => {
                 cfg.verbose = true;
                 i += 1;
@@ -320,6 +344,8 @@ fn parse_args() -> Config {
                        --ebpf-iface <IFACE>       Interface to attach eBPF TC hook (e.g. lan0 or wan0)\n\
                        --ebpf-dir <ingress|egress> TC hook direction (default: ingress)\n\
                        --preserve-mark-mask <HEX> Upper ct_mark/SO_MARK bits to preserve for policy routing\n\
+                       --stats-file <PATH>        Atomically export live JSON telemetry to PATH (tmpfs)\n\
+                       --stats-interval <SECS>    Telemetry export interval in seconds (default: 2)\n\
                        -v, --verbose              Print per-flow decisions"
                 );
                 std::process::exit(0);
@@ -338,6 +364,7 @@ fn run_worker(
     cfg: Config,
     sessions: Arc<SessionTable>,
     stats: Arc<RuntimeStats>,
+    ua_samples: Option<Arc<UaSampleTable>>,
 ) {
     let mut spans: SmallVec<[UaSpan; 8]> = SmallVec::new();
     let mut old_tmp = [0u8; 512];
@@ -524,6 +551,15 @@ fn run_worker(
 
             let mut modified_len = if l3_res.modified { Some(orig_len) } else { None };
             if !spans.is_empty() {
+                if let Some(ref tbl) = ua_samples {
+                    if let Some(first) = spans.iter().find(|s| s.repl_offset == 0 && s.len > 0) {
+                        let abs_start = info.payload_offset + first.offset;
+                        let sample_end = (abs_start + first.len.min(MAX_UA_SAMPLE_LEN)).min(pkt.len());
+                        if abs_start < sample_end {
+                            tbl.record_packet(pkt, ip.is_ipv6, &pkt[abs_start..sample_end]);
+                        }
+                    }
+                }
                 for span in &spans {
                     let abs_start = info.payload_offset + span.offset;
                     let mut done = 0usize;
@@ -651,11 +687,20 @@ fn main() {
             libc::SIGTERM,
             handle_signal as *const () as libc::sighandler_t,
         );
+        libc::signal(
+            libc::SIGUSR1,
+            handle_usr1 as *const () as libc::sighandler_t,
+        );
     }
 
+    let started_at = Instant::now();
     let cfg = parse_args();
     let sessions = Arc::new(SessionTable::new());
     let stats = Arc::new(RuntimeStats::new());
+    let ua_samples = cfg
+        .stats_file
+        .as_ref()
+        .map(|_| Arc::new(UaSampleTable::new()));
 
     // Optional Stage-2 Aya eBPF TC fast-path loader (with graceful fallback to pure NFQUEUE).
     #[cfg(feature = "ebpf")]
@@ -783,18 +828,98 @@ fn main() {
         let w_cfg = cfg.clone();
         let w_sessions = Arc::clone(&sessions);
         let w_stats = Arc::clone(&stats);
+        let w_samples = ua_samples.as_ref().map(Arc::clone);
         let h = thread::Builder::new()
             .name(format!("nfq-{qnum}"))
             .stack_size(256 * 1024)
-            .spawn(move || run_worker(qnum, sock, w_cfg, w_sessions, w_stats))
+            .spawn(move || run_worker(qnum, sock, w_cfg, w_sessions, w_stats, w_samples))
             .expect("failed to spawn nfq worker");
         workers.push(h);
+    }
+
+    let export_snapshot = |path: &std::path::Path| {
+        let nfq_snap = NfqSnapshot {
+            packets_seen: stats.packets_seen.load(Ordering::Relaxed) as u64,
+            l0_empty: stats.empty_payload_fastpath.load(Ordering::Relaxed) as u64,
+            l1_hits: stats.l1_non_http_hits.load(Ordering::Relaxed) as u64,
+            not_http: stats.marked_not_http.load(Ordering::Relaxed) as u64,
+            keepalive: stats.marked_keepalive.load(Ordering::Relaxed) as u64,
+            close_offload: stats.marked_close_offload.load(Ordering::Relaxed) as u64,
+            ua_rewritten: stats.ua_rewritten.load(Ordering::Relaxed) as u64,
+            l3_mutated: stats.l3_mutated.load(Ordering::Relaxed) as u64,
+            ttl_rewritten: stats.ttl_rewritten.load(Ordering::Relaxed) as u64,
+            ipid_zeroed: stats.ipid_zeroed.load(Ordering::Relaxed) as u64,
+            tcp_ts_cleared: stats.tcp_ts_cleared.load(Ordering::Relaxed) as u64,
+            tcp_win_rewritten: stats.tcp_win_rewritten.load(Ordering::Relaxed) as u64,
+            quic_blocked: stats.quic_blocked.load(Ordering::Relaxed) as u64,
+            desync_reordered: stats.desync_reordered.load(Ordering::Relaxed) as u64,
+            desync_injected: stats.desync_injected.load(Ordering::Relaxed) as u64,
+            ct_destroyed: stats.ct_destroyed.load(Ordering::Relaxed) as u64,
+        };
+        #[cfg(feature = "ebpf")]
+        let ebpf_snap = if let Some(ref fp) = ebpf_guard {
+            let es = fp.read_stats();
+            EbpfSnapshot {
+                attached: true,
+                iface: fp.iface().to_string(),
+                dir: fp.attach_label().to_string(),
+                packets_seen: es.packets_seen,
+                ua_rewritten: es.ua_rewritten,
+                fallback_to_nfq: es.fallback_to_nfq,
+                ttl_rewritten: es.ttl_rewritten,
+                ipid_zeroed: es.ipid_zeroed,
+                tcp_ts_cleared: es.tcp_ts_cleared,
+                tcp_win_rewritten: es.tcp_win_rewritten,
+                quic_blocked: es.quic_blocked,
+            }
+        } else {
+            EbpfSnapshot::default()
+        };
+        #[cfg(not(feature = "ebpf"))]
+        let ebpf_snap = EbpfSnapshot::default();
+
+        let meta = StatsMeta {
+            uptime_s: started_at.elapsed().as_secs(),
+            pid: std::process::id(),
+            queue_start: cfg.queue_start,
+            queues: cfg.queue_count,
+            ua_mode: if cfg.ua_template.is_empty() {
+                "repeat-F"
+            } else {
+                "custom"
+            },
+            active_sessions: sessions.len(),
+        };
+        let samples = ua_samples
+            .as_ref()
+            .map(|t| t.snapshot())
+            .unwrap_or_default();
+        let json = render_stats_json(&meta, &nfq_snap, &ebpf_snap, &samples);
+        let _ = write_stats_atomic(path, &json);
+    };
+
+    if let Some(ref stats_path_str) = cfg.stats_file {
+        let stats_path = std::path::Path::new(stats_path_str);
+        export_snapshot(stats_path);
+        let interval = Duration::from_secs(cfg.stats_interval);
+        let mut last_flush = Instant::now();
+        while !SHUTDOWN.load(Ordering::Relaxed) {
+            thread::sleep(Duration::from_millis(200));
+            if FLUSH_STATS.swap(false, Ordering::Relaxed) || last_flush.elapsed() >= interval {
+                export_snapshot(stats_path);
+                last_flush = Instant::now();
+            }
+        }
     }
 
     for h in workers {
         let _ = h.join();
     }
     let _ = ct_handle.join();
+
+    if let Some(ref stats_path_str) = cfg.stats_file {
+        export_snapshot(std::path::Path::new(stats_path_str));
+    }
 
     #[cfg(feature = "ebpf")]
     if let Some(ref fp) = ebpf_guard {
