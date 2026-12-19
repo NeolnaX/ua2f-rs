@@ -1,6 +1,9 @@
+use std::cell::Cell;
 use std::io;
 use std::os::fd::RawFd;
-use uarf_common::{PacketConfig, DESYNC_INJECT_SO_MARK, MIN_REWRITE_TTL};
+use uarf_common::{
+    sanitize_preserve_mark_mask, PacketConfig, DESYNC_INJECT_SO_MARK, MIN_REWRITE_TTL,
+};
 
 use crate::checksum::{
     compute_ipv4_header_checksum, compute_tcp_checksum_ipv4, compute_tcp_checksum_ipv6,
@@ -427,6 +430,8 @@ pub fn build_desync_inject_packet(
 pub struct RawInjector {
     fd4: Option<RawFd>,
     fd6: Option<RawFd>,
+    mark4: Cell<u32>,
+    mark6: Cell<u32>,
 }
 
 impl RawInjector {
@@ -452,7 +457,12 @@ impl RawInjector {
         if fd4.is_none() && fd6.is_none() {
             return Err(err4.or(err6).expect("both raw sockets failed"));
         }
-        Ok(Self { fd4, fd6 })
+        Ok(Self {
+            fd4,
+            fd6,
+            mark4: Cell::new(DESYNC_INJECT_SO_MARK),
+            mark6: Cell::new(DESYNC_INJECT_SO_MARK),
+        })
     }
 
     pub fn supports(&self, is_ipv6: bool) -> bool {
@@ -464,6 +474,17 @@ impl RawInjector {
     }
 
     pub fn send_packet(&self, pkt: &[u8], is_ipv6: bool, dst_ip: [u8; 16]) -> io::Result<()> {
+        self.send_packet_marked(pkt, is_ipv6, dst_ip, 0)
+    }
+
+    pub fn send_packet_marked(
+        &self,
+        pkt: &[u8],
+        is_ipv6: bool,
+        dst_ip: [u8; 16],
+        preserved_mark: u32,
+    ) -> io::Result<()> {
+        let target_mark = DESYNC_INJECT_SO_MARK | sanitize_preserve_mark_mask(preserved_mark);
         if is_ipv6 {
             let Some(fd) = self.fd6 else {
                 return Err(io::Error::new(
@@ -471,6 +492,10 @@ impl RawInjector {
                     "IPv6 raw injector socket unavailable",
                 ));
             };
+            if self.mark6.get() != target_mark {
+                set_socket_mark(fd, target_mark)?;
+                self.mark6.set(target_mark);
+            }
             let mut addr: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
             addr.sin6_family = libc::AF_INET6 as libc::sa_family_t;
             addr.sin6_addr.s6_addr = dst_ip;
@@ -501,6 +526,10 @@ impl RawInjector {
                     "IPv4 raw injector socket unavailable",
                 ));
             };
+            if self.mark4.get() != target_mark {
+                set_socket_mark(fd, target_mark)?;
+                self.mark4.set(target_mark);
+            }
             let mut addr: libc::sockaddr_in = unsafe { std::mem::zeroed() };
             addr.sin_family = libc::AF_INET as libc::sa_family_t;
             addr.sin_addr.s_addr = u32::from_ne_bytes([dst_ip[0], dst_ip[1], dst_ip[2], dst_ip[3]]);
@@ -539,6 +568,23 @@ impl Drop for RawInjector {
     }
 }
 
+fn set_socket_mark(fd: RawFd, mark: u32) -> io::Result<()> {
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_MARK,
+            &mark as *const _ as *const libc::c_void,
+            std::mem::size_of::<u32>() as libc::socklen_t,
+        )
+    };
+    if rc < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
 fn open_raw_socket(is_ipv6: bool) -> io::Result<RawFd> {
     let domain = if is_ipv6 {
         libc::AF_INET6
@@ -556,7 +602,6 @@ fn open_raw_socket(is_ipv6: bool) -> io::Result<RawFd> {
         return Err(io::Error::last_os_error());
     }
     let one: libc::c_int = 1;
-    let mark: u32 = DESYNC_INJECT_SO_MARK;
     let hdrincl_rc = unsafe {
         libc::setsockopt(
             fd,
@@ -579,17 +624,7 @@ fn open_raw_socket(is_ipv6: bool) -> io::Result<RawFd> {
         unsafe { libc::close(fd) };
         return Err(err);
     }
-    let mark_rc = unsafe {
-        libc::setsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_MARK,
-            &mark as *const _ as *const libc::c_void,
-            std::mem::size_of::<u32>() as libc::socklen_t,
-        )
-    };
-    if mark_rc < 0 {
-        let err = io::Error::last_os_error();
+    if let Err(err) = set_socket_mark(fd, DESYNC_INJECT_SO_MARK) {
         unsafe { libc::close(fd) };
         return Err(err);
     }

@@ -43,7 +43,16 @@ pub const DEFAULT_QUEUE_COUNT: u16 = 4;
 pub const MAX_UA_TEMPLATE_LEN: usize = 256;
 pub const DESYNC_MAX_PORTS: usize = 8;
 pub const DESYNC_INJECT_SO_MARK: u32 = 0x200cf;
+pub const UARF_RESERVED_MARK_MASK: u32 = 0x000f_ffff;
 pub const MIN_REWRITE_TTL: u8 = 10;
+
+/// Strips bits reserved by UARF's internal connmark and skb-mark protocol so an
+/// external policy-routing mask (such as `0xf000_0000` for dual-WAN routing)
+/// never collides with `ConnMark`, `DESYNC_INJECT_SO_MARK`, or `EBPF_SKB_MARK_*`.
+#[inline]
+pub const fn sanitize_preserve_mark_mask(mask: u32) -> u32 {
+    mask & !UARF_RESERVED_MARK_MASK
+}
 
 /// Packet skb->mark values set by `uarf-ebpf` TC fast-path to tell nftables that
 /// User-Agent rewriting already completed in-kernel and NFQUEUE can be bypassed.

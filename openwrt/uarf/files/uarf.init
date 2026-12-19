@@ -874,6 +874,13 @@ start_service() {
 		return 0
 	fi
 
+	if [ -f "${UARF_CG_ACTIVE_FILE:-/tmp/campusguard/active_mode}" ]; then
+		log_msg warn "CampusGuard is actively orchestrating uarf-core; skipping standalone uarf service to prevent NFQUEUE/nftables collision"
+		cleanup_firewall
+		UARF_START_RC=0
+		return 0
+	fi
+
 	read_and_validate_core_uci || return 1
 
 	config_get custom_ua main custom_ua ""
@@ -939,6 +946,7 @@ service_started() {
 }
 
 reload_fw() {
+	[ -f "${UARF_CG_ACTIVE_FILE:-/tmp/campusguard/active_mode}" ] && return 0
 	config_load uarf
 
 	local enabled handle_fw

@@ -24,7 +24,8 @@ use std::time::{Duration, Instant};
 
 use smallvec::SmallVec;
 use uarf_common::{
-    ConnMark, PacketConfig, DEFAULT_QUEUE_COUNT, DEFAULT_QUEUE_START, DESYNC_MAX_PORTS,
+    sanitize_preserve_mark_mask, ConnMark, PacketConfig, DEFAULT_QUEUE_COUNT, DEFAULT_QUEUE_START,
+    DESYNC_MAX_PORTS,
 };
 
 use crate::cache::SessionTable;
@@ -109,6 +110,54 @@ pub(crate) fn resolve_verdict_after_reorder(
     }
 }
 
+pub(crate) fn parse_u32_mask(raw: &str) -> Option<u32> {
+    let trimmed = raw.trim();
+    if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        u32::from_str_radix(hex, 16).ok()
+    } else {
+        trimmed.parse::<u32>().ok()
+    }
+}
+
+pub(crate) fn split_connmark(raw_ct_mark: u32, preserve_mask: u32) -> (u32, ConnMark) {
+    let mask = sanitize_preserve_mark_mask(preserve_mask);
+    (raw_ct_mark & mask, ConnMark::from_u32(raw_ct_mark & !mask))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MarkUpdate {
+    NotHttp(u32),
+    KeepAlive(u32),
+}
+
+pub(crate) fn compute_desired_connmark(
+    verdict: FlowVerdict,
+    cur_mark: ConnMark,
+    preserved_mark: u32,
+) -> Option<MarkUpdate> {
+    let high = sanitize_preserve_mark_mask(preserved_mark);
+    match verdict {
+        FlowVerdict::NotHttp => {
+            if cur_mark != ConnMark::NotHttp {
+                Some(MarkUpdate::NotHttp(high | ConnMark::NOT_HTTP))
+            } else {
+                None
+            }
+        }
+        FlowVerdict::HttpKeepAlive | FlowVerdict::HttpCloseOffload => {
+            if cur_mark != ConnMark::HttpKeepAlive {
+                Some(MarkUpdate::KeepAlive(high | ConnMark::HTTP_KEEPALIVE))
+            } else {
+                None
+            }
+        }
+        FlowVerdict::NeedMore => None,
+    }
+}
+
 fn parse_desync_ports(raw: &str, out: &mut [u16; DESYNC_MAX_PORTS]) -> u8 {
     let mut len = 0usize;
     for tok in raw.split(|c: char| c == ',' || c.is_whitespace()) {
@@ -135,6 +184,7 @@ struct Config {
     ebpf_obj: Option<String>,
     ebpf_iface: Option<String>,
     ebpf_dir: String,
+    preserve_mark_mask: u32,
     pkt_cfg: PacketConfig,
 }
 
@@ -148,6 +198,7 @@ fn parse_args() -> Config {
         ebpf_obj: None,
         ebpf_iface: None,
         ebpf_dir: "ingress".to_string(),
+        preserve_mark_mask: 0,
         pkt_cfg: PacketConfig {
             bypass_intranet: 1,
             desync_reorder_bytes: 1500,
@@ -247,6 +298,12 @@ fn parse_args() -> Config {
                     parse_desync_ports(&args[i + 1], &mut cfg.pkt_cfg.desync_ports);
                 i += 2;
             }
+            "--preserve-mark-mask" if i + 1 < args.len() => {
+                if let Some(m) = parse_u32_mask(&args[i + 1]) {
+                    cfg.preserve_mark_mask = sanitize_preserve_mark_mask(m);
+                }
+                i += 2;
+            }
             "-v" | "--verbose" => {
                 cfg.verbose = true;
                 i += 1;
@@ -262,6 +319,7 @@ fn parse_args() -> Config {
                        --ebpf <PATH>              Path to compiled uarf-ebpf ELF object\n\
                        --ebpf-iface <IFACE>       Interface to attach eBPF TC hook (e.g. lan0 or wan0)\n\
                        --ebpf-dir <ingress|egress> TC hook direction (default: ingress)\n\
+                       --preserve-mark-mask <HEX> Upper ct_mark/SO_MARK bits to preserve for policy routing\n\
                        -v, --verbose              Print per-flow decisions"
                 );
                 std::process::exit(0);
@@ -325,6 +383,7 @@ fn run_worker(
             }
 
             let tcp_info = parse_tcp_from_ip(pkt, ip);
+            let (preserved_mark, cur_mark) = split_connmark(view.ct_mark, cfg.preserve_mark_mask);
 
             // Desync Inject: on incoming reply-direction SYN-ACK, inject low-TTL fake PSH+ACK to confuse DPI.
             if cfg.pkt_cfg.desync_inject != 0 {
@@ -348,7 +407,12 @@ fn run_worker(
                                     let skip_intranet = cfg.pkt_cfg.bypass_intranet != 0
                                         && is_intranet_dst(is_v6, &dst);
                                     if !skip_intranet {
-                                        match inj.send_packet(&inject_buf[..ilen], is_v6, dst) {
+                                        match inj.send_packet_marked(
+                                            &inject_buf[..ilen],
+                                            is_v6,
+                                            dst,
+                                            preserved_mark,
+                                        ) {
                                             Ok(()) => {
                                                 stats.desync_injected.fetch_add(1, Ordering::Relaxed);
                                             }
@@ -404,7 +468,6 @@ fn run_worker(
             }
 
             // Only proven non-HTTP streams may bypass rewriting.
-            let cur_mark = ConnMark::from_u32(view.ct_mark);
             if cur_mark == ConnMark::NotHttp {
                 return (false, None, if l3_res.modified { Some(orig_len) } else { None });
             }
@@ -509,10 +572,11 @@ fn run_worker(
                             split_point,
                             &mut reorder_buf,
                         ) {
-                            match inj.send_packet(
+                            match inj.send_packet_marked(
                                 &reorder_buf[..second.pkt_len],
                                 second.is_ipv6,
                                 second.dst_ip,
+                                preserved_mark,
                             ) {
                                 Ok(()) => {
                                     if let Some(first_len) = truncate_desync_reorder_first_half(
@@ -551,35 +615,19 @@ fn run_worker(
 
             let verdict =
                 resolve_verdict_after_reorder(verdict, did_reorder, desync_budget_remaining);
-            let desired_mark = match verdict {
-                FlowVerdict::NotHttp => {
-                    sessions.remove(conn_id);
-                    if cur_mark != ConnMark::NotHttp {
-                        stats.marked_not_http.fetch_add(1, Ordering::Relaxed);
-                        Some(ConnMark::NOT_HTTP)
-                    } else {
-                        None
-                    }
+            if matches!(verdict, FlowVerdict::NotHttp) {
+                sessions.remove(conn_id);
+            }
+            let desired_mark = match compute_desired_connmark(verdict, cur_mark, preserved_mark) {
+                Some(MarkUpdate::NotHttp(m)) => {
+                    stats.marked_not_http.fetch_add(1, Ordering::Relaxed);
+                    Some(m)
                 }
-                FlowVerdict::HttpKeepAlive => {
-                    if cur_mark != ConnMark::HttpKeepAlive {
-                        stats.marked_keepalive.fetch_add(1, Ordering::Relaxed);
-                        Some(ConnMark::HTTP_KEEPALIVE)
-                    } else {
-                        None
-                    }
+                Some(MarkUpdate::KeepAlive(m)) => {
+                    stats.marked_keepalive.fetch_add(1, Ordering::Relaxed);
+                    Some(m)
                 }
-                FlowVerdict::HttpCloseOffload => {
-                    // A sent request is not necessarily acknowledged. Retain its
-                    // rewrite history and never offload its upstream retransmits.
-                    if cur_mark != ConnMark::HttpKeepAlive {
-                        stats.marked_keepalive.fetch_add(1, Ordering::Relaxed);
-                        Some(ConnMark::HTTP_KEEPALIVE)
-                    } else {
-                        None
-                    }
-                }
-                FlowVerdict::NeedMore => None,
+                None => None,
             };
 
             (false, desired_mark, modified_len)
@@ -830,5 +878,41 @@ mod main_logic_tests {
         assert_eq!(dfa.desync_bytes, 100);
         assert!(dfa.is_reordered_retransmit(1050));
         assert!(!dfa.is_reordered_retransmit(1100));
+    }
+
+    #[test]
+    fn preserve_mark_mask_preserves_policy_routing_bits_without_touching_reserved_bits() {
+        assert_eq!(parse_u32_mask("0xf0000000"), Some(0xf000_0000));
+        assert_eq!(parse_u32_mask("0X30000000"), Some(0x3000_0000));
+        assert_eq!(parse_u32_mask("4026531840"), Some(0xf000_0000));
+        assert_eq!(parse_u32_mask("invalid"), None);
+
+        // Low 20 bits reserved for ConnMark / DESYNC_INJECT_SO_MARK are always masked out.
+        assert_eq!(sanitize_preserve_mark_mask(0xffff_ffff), 0xfff0_0000);
+
+        let (high, mark) = split_connmark(0x2000_002b, 0xf000_0000);
+        assert_eq!(high, 0x2000_0000);
+        assert_eq!(mark, ConnMark::NotHttp);
+
+        let (high_uncls, mark_uncls) = split_connmark(0x1000_0000, 0xf000_0000);
+        assert_eq!(high_uncls, 0x1000_0000);
+        assert_eq!(mark_uncls, ConnMark::Unclassified);
+
+        assert_eq!(
+            compute_desired_connmark(FlowVerdict::NotHttp, ConnMark::Unclassified, 0x2000_0000),
+            Some(MarkUpdate::NotHttp(0x2000_0000 | ConnMark::NOT_HTTP))
+        );
+        assert_eq!(
+            compute_desired_connmark(FlowVerdict::NotHttp, ConnMark::NotHttp, 0x2000_0000),
+            None
+        );
+        assert_eq!(
+            compute_desired_connmark(
+                FlowVerdict::HttpCloseOffload,
+                ConnMark::Unclassified,
+                0x1000_0000
+            ),
+            Some(MarkUpdate::KeepAlive(0x1000_0000 | ConnMark::HTTP_KEEPALIVE))
+        );
     }
 }
