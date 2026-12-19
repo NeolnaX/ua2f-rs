@@ -2,7 +2,7 @@
 #![no_main]
 
 use aya_ebpf::{
-    bindings::{__sk_buff, TC_ACT_OK, TC_ACT_SHOT},
+    bindings::{__sk_buff, TC_ACT_SHOT},
     helpers::{
         bpf_l3_csum_replace, bpf_l4_csum_replace, bpf_skb_load_bytes,
         bpf_skb_store_bytes,
@@ -15,6 +15,10 @@ use uarf_common::{
     PacketConfig, Stats, UaTemplate, DESYNC_INJECT_SO_MARK, EBPF_SKB_MARK_BYPASS_EMPTY,
     MIN_REWRITE_TTL,
 };
+
+// Return TCX_NEXT (-1 == TC_ACT_UNSPEC) instead of TC_ACT_OK (0 == TCX_PASS) so
+// downstream TCX programs on the same hook (e.g. campus-qos) continue executing.
+const TC_ACT_OK: i32 = -1;
 
 const ETH_HDR_LEN: usize = 14;
 const ETH_P_IP: u16 = 0x0800;
