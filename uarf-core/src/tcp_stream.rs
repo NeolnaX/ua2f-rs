@@ -10,6 +10,7 @@ use crate::http_dfa::{FlowVerdict, HttpStreamDfa, UaSpan};
 
 const HISTORY_PACKETS: usize = 128;
 const HISTORY_BYTES: usize = 65_536;
+const MAX_OOB_BODY_RANGES: usize = 8;
 
 struct RewriteRecord {
     seq: u32,
@@ -23,6 +24,8 @@ pub struct TcpStream {
     history_bytes: usize,
     syn_seq: Option<u32>,
     verdict: FlowVerdict,
+    /// Out-of-order TCP ranges already accepted strictly inside a `Content-Length` body.
+    oob_body_ranges: SmallVec<[(u32, u32); MAX_OOB_BODY_RANGES]>,
 }
 
 impl Deref for TcpStream {
@@ -46,6 +49,54 @@ impl TcpStream {
             history_bytes: 0,
             syn_seq: None,
             verdict: FlowVerdict::NeedMore,
+            oob_body_ranges: SmallVec::new(),
+        }
+    }
+
+    fn record_oob_body_range(&mut self, start: u32, end: u32) -> bool {
+        for r in &mut self.oob_body_ranges {
+            let s_le_re = (start.wrapping_sub(r.1) as i32) <= 0;
+            let e_ge_rs = (end.wrapping_sub(r.0) as i32) >= 0;
+            if s_le_re && e_ge_rs {
+                if (start.wrapping_sub(r.0) as i32) < 0 {
+                    r.0 = start;
+                }
+                if (end.wrapping_sub(r.1) as i32) > 0 {
+                    r.1 = end;
+                }
+                return true;
+            }
+        }
+        if self.oob_body_ranges.len() >= MAX_OOB_BODY_RANGES {
+            return false;
+        }
+        self.oob_body_ranges.push((start, end));
+        true
+    }
+
+    fn drain_contiguous_oob_body(&mut self) {
+        while let Some(expected) = self.dfa.next_seq {
+            let mut progressed = false;
+            let mut idx = 0;
+            while idx < self.oob_body_ranges.len() {
+                let (s, e) = self.oob_body_ranges[idx];
+                if (s.wrapping_sub(expected) as i32) <= 0 {
+                    self.oob_body_ranges.swap_remove(idx);
+                    let advance = e.wrapping_sub(expected) as i32;
+                    if advance > 0 {
+                        let adv = advance as u32;
+                        self.dfa.advance_fixed_body(adv as u64);
+                        self.dfa.next_seq = Some(expected.wrapping_add(adv));
+                        progressed = true;
+                        break;
+                    }
+                } else {
+                    idx += 1;
+                }
+            }
+            if !progressed {
+                break;
+            }
         }
     }
 
@@ -69,6 +120,15 @@ impl TcpStream {
         let expected = self.dfa.next_seq.unwrap_or(seq);
         let diff = seq.wrapping_sub(expected) as i32;
         if diff > 0 {
+            // Allow out-of-order segments strictly inside a known fixed-length HTTP body
+            // (zero chance of containing headers) so Wi-Fi reordering does not stall POST uploads.
+            if self
+                .dfa
+                .is_within_fixed_body(diff as u64, payload.len() as u64)
+                && self.record_oob_body_range(seq, seq.wrapping_add(payload.len() as u32))
+            {
+                return Some(self.verdict);
+            }
             return None;
         }
         let overlap = if diff < 0 {
@@ -126,6 +186,9 @@ impl TcpStream {
             spans.push(span);
         }
         self.dfa.next_seq = Some(seq.wrapping_add(payload.len() as u32));
+        if !self.oob_body_ranges.is_empty() {
+            self.drain_contiguous_oob_body();
+        }
         Some(self.verdict)
     }
 }
@@ -224,5 +287,32 @@ mod tests {
         }
         assert!(rewrite(&mut stream, 100, req).is_none());
         assert_eq!(stream.history.len(), HISTORY_PACKETS);
+    }
+
+    #[test]
+    fn out_of_order_fixed_body_passes_and_rewrites_next_keepalive_request() {
+        let mut stream = TcpStream::new();
+        stream.observe_syn(99);
+        let hdr = b"POST /up HTTP/1.1\r\nContent-Length: 10\r\nUser-Agent: Secret1\r\n\r\n";
+        let body1 = b"01234";
+        let body2 = b"56789";
+        let next = b"GET /next HTTP/1.1\r\nUser-Agent: Secret2\r\n\r\n";
+
+        let seq_body1 = 100 + hdr.len() as u32;
+        let seq_body2 = seq_body1 + body1.len() as u32;
+        let seq_next = seq_body2 + body2.len() as u32;
+
+        let out_hdr = rewrite(&mut stream, 100, hdr).unwrap();
+        assert!(!out_hdr.windows(7).any(|w| w == b"Secret1"));
+        // Out-of-order body2 arrives before body1: passes cleanly without stalling.
+        assert_eq!(rewrite(&mut stream, seq_body2, body2).unwrap(), body2);
+        // Out-of-order next request headers still fail closed until body completes!
+        assert!(rewrite(&mut stream, seq_next, next).is_none());
+        // Missing body1 arrives -> coalesces body2 and reaches next_seq == seq_next.
+        assert_eq!(rewrite(&mut stream, seq_body1, body1).unwrap(), body1);
+        assert_eq!(stream.next_seq, Some(seq_next));
+        // Next request is parsed and rewritten cleanly.
+        let out_next = rewrite(&mut stream, seq_next, next).unwrap();
+        assert!(!out_next.windows(7).any(|w| w == b"Secret2"));
     }
 }

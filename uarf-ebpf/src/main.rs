@@ -12,8 +12,8 @@ use aya_ebpf::{
     programs::TcContext,
 };
 use uarf_common::{
-    PacketConfig, Stats, UaTemplate, DESYNC_INJECT_SO_MARK, EBPF_SKB_MARK_BYPASS_EMPTY,
-    MIN_REWRITE_TTL,
+    PacketConfig, Stats, UaTemplate, DESYNC_INJECT_SO_MARK, DESYNC_REORDER_SO_MARK,
+    EBPF_SKB_MARK_BYPASS_EMPTY, MIN_REWRITE_TTL, UARF_RESERVED_MARK_MASK,
 };
 
 // Return TCX_NEXT (-1 == TC_ACT_UNSPEC) instead of TC_ACT_OK (0 == TCX_PASS) so
@@ -166,6 +166,35 @@ fn rewrite_tcp_syn_opts(
             }
         }
     }
+    if pcfg.clear_ecn != 0 {
+        let doff_byte = pkt_at(&sc.pkt, (l4_off + 12) & 0x1ff);
+        let cur_flags = pkt_at(&sc.pkt, (l4_off + 13) & 0x1ff);
+        if (cur_flags & 0xc0) != 0 {
+            let new_flags = cur_flags & !0xc0;
+            let old_word_be = u16::from_ne_bytes([doff_byte, cur_flags]);
+            let new_word_be = u16::from_ne_bytes([doff_byte, new_flags]);
+            let stored = unsafe {
+                bpf_skb_store_bytes(
+                    skb,
+                    (l4_off + 13) as u32,
+                    &new_flags as *const u8 as *const _,
+                    1,
+                    0,
+                )
+            };
+            if stored == 0 {
+                let _ = unsafe {
+                    bpf_l4_csum_replace(
+                        skb,
+                        (l4_off + 16) as u32,
+                        old_word_be as u64,
+                        new_word_be as u64,
+                        2,
+                    )
+                };
+            }
+        }
+    }
 }
 
 /// IPv4 L3 anti-detection rewrite (RFC 6864 IPID zeroing + TTL), kept out of
@@ -211,6 +240,35 @@ fn rewrite_ipv4_l3(
                         unsafe { (*stats).ipid_zeroed += 1 };
                     }
                 }
+            }
+        }
+    }
+    if pcfg.clear_ecn != 0 {
+        let ver_ihl = pkt_at(&sc.pkt, ETH_HDR_LEN);
+        let cur_tos = pkt_at(&sc.pkt, ETH_HDR_LEN + 1);
+        if (cur_tos & 0x03) != 0 {
+            let new_tos = cur_tos & !0x03;
+            let old_word_be = u16::from_ne_bytes([ver_ihl, cur_tos]);
+            let new_word_be = u16::from_ne_bytes([ver_ihl, new_tos]);
+            let stored = unsafe {
+                bpf_skb_store_bytes(
+                    skb,
+                    (ETH_HDR_LEN + 1) as u32,
+                    &new_tos as *const u8 as *const _,
+                    1,
+                    0,
+                )
+            };
+            if stored == 0 {
+                let _ = unsafe {
+                    bpf_l3_csum_replace(
+                        skb,
+                        (ETH_HDR_LEN + 10) as u32,
+                        old_word_be as u64,
+                        new_word_be as u64,
+                        2,
+                    )
+                };
             }
         }
     }
@@ -273,6 +331,22 @@ fn handle_ipv6(
     }
     if pcfg.bypass_intranet != 0 && is_intranet_ipv6(&sc.pkt) {
         return TC_ACT_OK;
+    }
+    if pcfg.clear_ecn != 0 {
+        // IPv6 Traffic Class ECN bits are bits 5..4 of byte 1 (mask 0x30); no L3 checksum.
+        let b1 = pkt_at(&sc.pkt, ETH_HDR_LEN + 1);
+        if (b1 & 0x30) != 0 {
+            let new_b1 = b1 & !0x30;
+            let _ = unsafe {
+                bpf_skb_store_bytes(
+                    skb,
+                    (ETH_HDR_LEN + 1) as u32,
+                    &new_b1 as *const u8 as *const _,
+                    1,
+                    0,
+                )
+            };
+        }
     }
     if pcfg.ttl > 0 {
         let wire_ttl = if pcfg.is_ingress != 0 {
@@ -388,7 +462,8 @@ pub fn uarf_tc_fastpath(ctx: TcContext) -> i32 {
 
 #[inline(always)]
 fn try_uarf_tc_fastpath(ctx: &TcContext) -> Result<i32, i64> {
-    if unsafe { (*ctx.skb.skb).mark } == DESYNC_INJECT_SO_MARK {
+    let low_mark = unsafe { (*ctx.skb.skb).mark } & UARF_RESERVED_MARK_MASK;
+    if low_mark == DESYNC_INJECT_SO_MARK || low_mark == DESYNC_REORDER_SO_MARK {
         return Ok(TC_ACT_OK);
     }
 
@@ -534,11 +609,13 @@ fn try_uarf_tc_fastpath(ctx: &TcContext) -> Result<i32, i64> {
         return Ok(TC_ACT_OK);
     }
 
-    // Empty TCP segment (pure ACK / window update, no FIN/RST): mark 0x2002e so nftables
-    // skips NFQUEUE queueing on upstream ACKs during bulk downloads.
+    // Empty TCP segment (pure ACK / window update, no FIN/RST): mark 0x2002e while
+    // preserving upper policy-routing / QoS bits (0xfff0_0000) so nftables skips NFQUEUE.
     if ip_tot_len > 0 && ip_tot_len <= ihl + tcp_doff && (tcp_flags & 0x05) == 0 {
         unsafe {
-            (*ctx.skb.skb).mark = EBPF_SKB_MARK_BYPASS_EMPTY;
+            let cur_mark = (*ctx.skb.skb).mark;
+            (*ctx.skb.skb).mark =
+                (cur_mark & !UARF_RESERVED_MARK_MASK) | EBPF_SKB_MARK_BYPASS_EMPTY;
         }
         return Ok(TC_ACT_OK);
     }

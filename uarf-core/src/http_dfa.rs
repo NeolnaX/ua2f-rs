@@ -24,6 +24,7 @@ const USER_AGENT_NAME: &[u8] = b"user-agent";
 const CONNECTION_NAME: &[u8] = b"connection";
 const CONTENT_LENGTH_NAME: &[u8] = b"content-length";
 const TRANSFER_ENCODING_NAME: &[u8] = b"transfer-encoding";
+const UPGRADE_NAME: &[u8] = b"upgrade";
 
 /// A byte span inside the current TCP payload belonging to a `User-Agent` header value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,13 +53,19 @@ pub enum FlowVerdict {
 }
 
 /// Fast zero-allocation check: could `data` be the beginning of an HTTP request method?
+/// Permits up to 2 leading empty CRLF/LF lines per RFC 7230 Section 3.5.
 pub fn looks_like_http_start(data: &[u8]) -> bool {
-    if data.is_empty() {
+    let mut skip = 0usize;
+    while skip < data.len() && skip < 4 && (data[skip] == b'\r' || data[skip] == b'\n') {
+        skip += 1;
+    }
+    let trimmed = &data[skip..];
+    if trimmed.is_empty() {
         return true;
     }
     for &m in HTTP_METHODS {
-        let cmp_len = data.len().min(m.len());
-        if &data[..cmp_len] == &m[..cmp_len] {
+        let cmp_len = trimmed.len().min(m.len());
+        if &trimmed[..cmp_len] == &m[..cmp_len] {
             return true;
         }
     }
@@ -115,6 +122,10 @@ enum State {
     NotHttp,
     /// Terminal close-offload state.
     ClosedOffload,
+    /// Protocol-switched tunnel (`CONNECT` or `Upgrade:` / WebSocket):
+    /// stops HTTP parsing immediately and lets subsequent binary tunnel payloads
+    /// transition to `NotHttp` (`ct mark = 43`) without touching encrypted bytes.
+    Tunneled,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,6 +134,7 @@ enum HeaderKind {
     Connection,
     ContentLength,
     TransferEncoding,
+    Upgrade,
     Other,
 }
 
@@ -148,9 +160,13 @@ pub struct HttpStreamDfa {
     ua_repl_offset: usize,
     /// Per-request connection semantics.
     is_http_1_0: bool,
+    is_connect_method: bool,
+    saw_upgrade: bool,
     saw_conn_close: bool,
     saw_conn_keepalive: bool,
     is_chunked: bool,
+    last_hdr_was_ua: bool,
+    leading_crlf_bytes: u8,
     content_length: u64,
     body_remaining: u64,
     chunk_size_acc: u64,
@@ -192,9 +208,13 @@ impl HttpStreamDfa {
             tok_len: 0,
             ua_repl_offset: 0,
             is_http_1_0: false,
+            is_connect_method: false,
+            saw_upgrade: false,
             saw_conn_close: false,
             saw_conn_keepalive: false,
             is_chunked: false,
+            last_hdr_was_ua: false,
+            leading_crlf_bytes: 0,
             content_length: 0,
             body_remaining: 0,
             chunk_size_acc: 0,
@@ -217,9 +237,13 @@ impl HttpStreamDfa {
         self.tok_len = 0;
         self.ua_repl_offset = 0;
         self.is_http_1_0 = false;
+        self.is_connect_method = false;
+        self.saw_upgrade = false;
         self.saw_conn_close = false;
         self.saw_conn_keepalive = false;
         self.is_chunked = false;
+        self.last_hdr_was_ua = false;
+        self.leading_crlf_bytes = 0;
         self.content_length = 0;
         self.body_remaining = 0;
         self.chunk_size_acc = 0;
@@ -273,6 +297,29 @@ impl HttpStreamDfa {
         }
     }
 
+    /// Returns true if an out-of-order segment `[diff, diff + seg_len)` lies strictly
+    /// within the remaining `Content-Length` fixed body (guaranteed zero HTTP headers).
+    #[inline]
+    pub fn is_within_fixed_body(&self, diff: u64, seg_len: u64) -> bool {
+        matches!(self.state, State::BodyFixed)
+            && seg_len > 0
+            && diff.checked_add(seg_len).is_some_and(|end| end <= self.body_remaining)
+    }
+
+    /// Consumes already-passed out-of-order body bytes once the preceding gap closes.
+    #[inline]
+    pub fn advance_fixed_body(&mut self, bytes: u64) {
+        if !matches!(self.state, State::BodyFixed) || bytes == 0 {
+            return;
+        }
+        if bytes >= self.body_remaining {
+            self.body_remaining = 0;
+            self.finish_body();
+        } else {
+            self.body_remaining -= bytes;
+        }
+    }
+
     fn classify_header(&self) -> HeaderKind {
         if self.hdr_name_overflow {
             return HeaderKind::Other;
@@ -286,6 +333,8 @@ impl HttpStreamDfa {
             HeaderKind::ContentLength
         } else if name == TRANSFER_ENCODING_NAME {
             HeaderKind::TransferEncoding
+        } else if name == UPGRADE_NAME {
+            HeaderKind::Upgrade
         } else {
             HeaderKind::Other
         }
@@ -297,6 +346,8 @@ impl HttpStreamDfa {
             self.saw_conn_close = true;
         } else if tok == b"keep-alive" {
             self.saw_conn_keepalive = true;
+        } else if tok == b"upgrade" {
+            self.saw_upgrade = true;
         }
         self.tok_len = 0;
     }
@@ -314,7 +365,10 @@ impl HttpStreamDfa {
     }
 
     fn finish_headers(&mut self) {
-        if self.is_chunked {
+        self.last_hdr_was_ua = false;
+        if self.is_connect_method || self.saw_upgrade {
+            self.state = State::Tunneled;
+        } else if self.is_chunked {
             self.chunk_size_acc = 0;
             self.chunk_size_has_digit = false;
             self.state = State::ChunkSize;
@@ -343,6 +397,12 @@ impl HttpStreamDfa {
         if matches!(self.state, State::NotHttp) {
             return FlowVerdict::NotHttp;
         }
+        if matches!(self.state, State::Tunneled) {
+            // A subsequent segment arrived strictly after CONNECT / Upgrade headers:
+            // the tunnel is now carrying opaque binary (TLS / WebSocket) traffic.
+            self.state = State::NotHttp;
+            return FlowVerdict::NotHttp;
+        }
         if matches!(self.state, State::ClosedOffload) {
             return FlowVerdict::HttpCloseOffload;
         }
@@ -354,9 +414,23 @@ impl HttpStreamDfa {
             match self.state {
                 State::NotHttp => return FlowVerdict::NotHttp,
                 State::ClosedOffload => return FlowVerdict::HttpCloseOffload,
+                State::Tunneled => {
+                    // Stay HttpKeepAlive on the request packet that ended the CONNECT/Upgrade
+                    // headers so retransmissions of the handshake still get UA rewriting.
+                    return FlowVerdict::HttpKeepAlive;
+                }
 
                 State::MethodPrefix => {
                     let b = data[i];
+                    // RFC 7230 Section 3.5: ignore up to 2 leading empty lines before Request-Line.
+                    if self.method_len == 0
+                        && (b == b'\r' || b == b'\n')
+                        && self.leading_crlf_bytes < 4
+                    {
+                        self.leading_crlf_bytes += 1;
+                        i += 1;
+                        continue;
+                    }
                     i += 1;
                     if (self.method_len as usize) < self.method_buf.len() {
                         self.method_buf[self.method_len as usize] = b;
@@ -366,9 +440,10 @@ impl HttpStreamDfa {
                             self.state = State::NotHttp;
                             return FlowVerdict::NotHttp;
                         }
-                        // After a confirmed HTTP request on keep-alive, tolerate unexpected bytes.
-                        self.state = State::RequestLine;
-                        continue;
+                        // Unrecognized non-HTTP bytes after a confirmed HTTP request
+                        // (e.g. protocol switch): never feed opaque binary into header parsing.
+                        self.state = State::Tunneled;
+                        return FlowVerdict::HttpKeepAlive;
                     }
 
                     let cur = &self.method_buf[..self.method_len as usize];
@@ -386,6 +461,7 @@ impl HttpStreamDfa {
 
                     if exact {
                         self.confirmed_http = true;
+                        self.is_connect_method = cur == b"CONNECT ";
                         self.req_tail_len = 0;
                         self.state = State::RequestLine;
                     } else if !prefix {
@@ -393,8 +469,9 @@ impl HttpStreamDfa {
                             self.state = State::NotHttp;
                             return FlowVerdict::NotHttp;
                         }
-                        // Non-HTTP upgrade (e.g., WebSocket after HTTP/1.1) on an already-confirmed stream:
-                        // keep it out of NotHttp unless we want; safe to stay KeepAlive.
+                        // Non-HTTP payload after a confirmed HTTP request (e.g., WebSocket / raw upgrade):
+                        // enter Tunneled so we never misparse binary bytes as HTTP headers.
+                        self.state = State::Tunneled;
                         return FlowVerdict::HttpKeepAlive;
                     }
                 }
@@ -444,7 +521,11 @@ impl HttpStreamDfa {
                     } else if b == b'\n' {
                         i += 1;
                         self.finish_headers();
+                    } else if self.last_hdr_was_ua && (b == b' ' || b == b'\t') {
+                        // RFC 7230 obs-fold continuation of User-Agent header: scrub folded lines too.
+                        self.state = State::UaSkipOws;
                     } else {
+                        self.last_hdr_was_ua = false;
                         self.hdr_name_len = 0;
                         self.hdr_name_overflow = false;
                         self.state = State::HeaderName;
@@ -465,21 +546,31 @@ impl HttpStreamDfa {
                         match self.classify_header() {
                             HeaderKind::UserAgent => {
                                 self.ua_repl_offset = 0;
+                                self.last_hdr_was_ua = true;
                                 self.state = State::UaSkipOws;
                             }
                             HeaderKind::Connection => {
+                                self.last_hdr_was_ua = false;
                                 self.tok_len = 0;
                                 self.state = State::ConnValue;
                             }
                             HeaderKind::ContentLength => {
+                                self.last_hdr_was_ua = false;
                                 self.content_length = 0;
                                 self.state = State::ContentLenValue;
                             }
                             HeaderKind::TransferEncoding => {
+                                self.last_hdr_was_ua = false;
                                 self.tok_len = 0;
                                 self.state = State::TransferEncValue;
                             }
+                            HeaderKind::Upgrade => {
+                                self.last_hdr_was_ua = false;
+                                self.saw_upgrade = true;
+                                self.state = State::OtherValue;
+                            }
                             HeaderKind::Other => {
+                                self.last_hdr_was_ua = false;
                                 self.state = State::OtherValue;
                             }
                         }
@@ -915,5 +1006,44 @@ mod tests {
         let mut dfa10 = HttpStreamDfa::new();
         let req10 = b"GET /old HTTP/1.0\r\nUser-Agent: OldClient\r\n\r\n";
         assert_eq!(dfa10.feed(req10, &mut spans), FlowVerdict::HttpCloseOffload);
+    }
+
+    #[test]
+    fn tc06_connect_and_upgrade_offload_subsequent_binary_without_corruption() {
+        let mut dfa = HttpStreamDfa::new();
+        let mut spans = SmallVec::new();
+        let mut req = b"CONNECT example.com:443 HTTP/1.1\r\nUser-Agent: SecretProxy/1.0\r\n\r\n".to_vec();
+        assert_eq!(dfa.feed(&req, &mut spans), FlowVerdict::HttpKeepAlive);
+        assert_eq!(spans.len(), 1);
+        apply_spans(&mut req, &spans, b"");
+        assert!(!req.windows(6).any(|w| w == b"Secret"));
+
+        // Subsequent TLS / binary tunnel payload containing fake header text must NEVER be modified
+        // and transitions cleanly to NotHttp for fast-path bypass.
+        let tunnel_payload = b"\x16\x03\x01\x00\x20\nUser-Agent: DoNotTouch\r\n";
+        assert_eq!(dfa.feed(tunnel_payload, &mut spans), FlowVerdict::NotHttp);
+        assert!(spans.is_empty());
+
+        let mut dfa_ws = HttpStreamDfa::new();
+        let mut ws_req = b"GET /ws HTTP/1.1\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nUser-Agent: WsSecret\r\n\r\n".to_vec();
+        assert_eq!(dfa_ws.feed(&ws_req, &mut spans), FlowVerdict::HttpKeepAlive);
+        assert_eq!(spans.len(), 1);
+        apply_spans(&mut ws_req, &spans, b"");
+        assert!(!ws_req.windows(8).any(|w| w == b"WsSecret"));
+        assert_eq!(dfa_ws.feed(b"\x81\x85\x37\xfa\x21\x3d\x7f\x9f\x4d\x51\x58", &mut spans), FlowVerdict::NotHttp);
+        assert!(spans.is_empty());
+    }
+
+    #[test]
+    fn tc07_leading_crlf_and_obs_fold_ua_are_rewritten() {
+        let mut dfa = HttpStreamDfa::new();
+        let mut spans = SmallVec::new();
+        let mut req = b"\r\nGET / HTTP/1.1\r\nUser-Agent: FirstLine\r\n SecondFolded\r\nHost: a.com\r\n\r\n".to_vec();
+        assert!(looks_like_http_start(&req));
+        assert_eq!(dfa.feed(&req, &mut spans), FlowVerdict::HttpKeepAlive);
+        assert_eq!(spans.len(), 2);
+        apply_spans(&mut req, &spans, b"");
+        assert!(!req.windows(9).any(|w| w == b"FirstLine"));
+        assert!(!req.windows(12).any(|w| w == b"SecondFolded"));
     }
 }

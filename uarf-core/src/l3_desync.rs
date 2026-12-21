@@ -3,6 +3,7 @@ use std::io;
 use std::os::fd::RawFd;
 use uarf_common::{
     sanitize_preserve_mark_mask, PacketConfig, DESYNC_INJECT_SO_MARK, MIN_REWRITE_TTL,
+    UARF_RESERVED_MARK_MASK,
 };
 
 use crate::checksum::{
@@ -30,6 +31,10 @@ pub fn apply_l3_l4_mutations(
         if pkt.len() < 40 {
             return res;
         }
+        if pcfg.clear_ecn != 0 && (pkt[1] & 0x30) != 0 {
+            pkt[1] &= !0x30;
+            res.modified = true;
+        }
         if pcfg.ttl > 0 {
             let cur_hop = pkt[7];
             if cur_hop >= MIN_REWRITE_TTL && cur_hop != pcfg.ttl {
@@ -56,6 +61,13 @@ pub fn apply_l3_l4_mutations(
                 res.ipid_zeroed = true;
             }
         }
+        if pcfg.clear_ecn != 0 && (pkt[1] & 0x03) != 0 {
+            let old_word = u16::from_be_bytes([pkt[0], pkt[1]]);
+            pkt[1] &= !0x03;
+            let new_word = u16::from_be_bytes([pkt[0], pkt[1]]);
+            update_ipv4_checksum_u16(&mut pkt[..ihl], old_word, new_word);
+            res.modified = true;
+        }
         if pcfg.ttl > 0 {
             let cur_ttl = pkt[8];
             if cur_ttl >= MIN_REWRITE_TTL && cur_ttl != pcfg.ttl {
@@ -80,6 +92,14 @@ pub fn apply_l3_l4_mutations(
     // SYN && !ACK
     if (tcp_flags & 0x12) != 0x02 {
         return res;
+    }
+
+    if pcfg.clear_ecn != 0 && (tcp_flags & 0xc0) != 0 {
+        let old_word = [pkt[tcp_offset + 12], pkt[tcp_offset + 13]];
+        let new_word = [pkt[tcp_offset + 12], tcp_flags & !0xc0];
+        pkt[tcp_offset + 13] = new_word[1];
+        update_tcp_checksum_incremental(pkt, tcp_offset, 12, &old_word, &new_word);
+        res.modified = true;
     }
 
     if pcfg.tcp_init_window > 0 {
@@ -246,6 +266,50 @@ pub fn build_desync_reorder_second_half(
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReorderFirstHalf {
+    pub pkt_len: usize,
+    pub is_ipv6: bool,
+    pub dst_ip: [u8; 16],
+}
+
+pub fn build_desync_reorder_first_half(
+    pkt: &[u8],
+    ip: IpPacketInfo,
+    tcp_offset: usize,
+    payload_offset: usize,
+    payload_len: usize,
+    split_point: usize,
+    out_buf: &mut Vec<u8>,
+) -> Option<ReorderFirstHalf> {
+    if ip.is_fragmented
+        || ip.frag_off != 0
+        || split_point == 0
+        || split_point >= payload_len
+        || payload_offset < tcp_offset + 20
+        || pkt.len() < payload_offset + payload_len
+    {
+        return None;
+    }
+    if (pkt[tcp_offset + 13] & 0x07) != 0 {
+        return None; // Do not split FIN, SYN, or RST packets
+    }
+
+    let first_pkt_len = payload_offset + split_point;
+    out_buf.clear();
+    out_buf.extend_from_slice(&pkt[..first_pkt_len]);
+
+    let (is_ipv6, dst_ip) =
+        finalize_reordered_packet(&mut out_buf[..first_pkt_len], tcp_offset, first_pkt_len)?;
+
+    Some(ReorderFirstHalf {
+        pkt_len: first_pkt_len,
+        is_ipv6,
+        dst_ip,
+    })
+}
+
+#[allow(dead_code)]
 pub fn truncate_desync_reorder_first_half(
     pkt: &mut [u8],
     ip: IpPacketInfo,
@@ -473,6 +537,7 @@ impl RawInjector {
         }
     }
 
+    #[allow(dead_code)]
     pub fn send_packet(&self, pkt: &[u8], is_ipv6: bool, dst_ip: [u8; 16]) -> io::Result<()> {
         self.send_packet_marked(pkt, is_ipv6, dst_ip, 0)
     }
@@ -484,7 +549,19 @@ impl RawInjector {
         dst_ip: [u8; 16],
         preserved_mark: u32,
     ) -> io::Result<()> {
-        let target_mark = DESYNC_INJECT_SO_MARK | sanitize_preserve_mark_mask(preserved_mark);
+        self.send_packet_with_base_mark(pkt, is_ipv6, dst_ip, DESYNC_INJECT_SO_MARK, preserved_mark)
+    }
+
+    pub fn send_packet_with_base_mark(
+        &self,
+        pkt: &[u8],
+        is_ipv6: bool,
+        dst_ip: [u8; 16],
+        base_mark: u32,
+        preserved_mark: u32,
+    ) -> io::Result<()> {
+        let target_mark =
+            (base_mark & UARF_RESERVED_MARK_MASK) | sanitize_preserve_mark_mask(preserved_mark);
         if is_ipv6 {
             let Some(fd) = self.fd6 else {
                 return Err(io::Error::new(
@@ -1968,5 +2045,56 @@ mod tests {
         assert!(!res.ipid_zeroed);
         assert_eq!(udp_pkt[7], 64);
         assert_eq!(&udp_pkt[40..], udp_before.as_slice());
+    }
+
+    #[test]
+    fn desync_reorder_builds_both_halves_without_mutating_original_and_clears_ecn() {
+        // 1. Verify build_desync_reorder_first_half leaves original packet intact and matches checksums.
+        let payload = b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n";
+        let tcp = tcp_segment(54321, 80, 1000, 2000, 0x18, 65535, &[], payload);
+        let mut pkt = ipv4_packet(CLIENT4, SERVER4, IPPROTO_TCP, 0x4000, 0, 128, &tcp);
+        set_tcp4_checksum(&mut pkt, 20, CLIENT4, SERVER4);
+        let orig_snapshot = pkt.clone();
+        let ip = parse_ip_packet(&pkt).unwrap();
+        let mut first_buf = Vec::new();
+        let mut second_buf = Vec::new();
+        let split = choose_desync_split_point(payload.len(), 0).unwrap();
+        let first = build_desync_reorder_first_half(&pkt, ip, 20, 40, payload.len(), split, &mut first_buf).unwrap();
+        let second = build_desync_reorder_second_half(&pkt, ip, 20, 40, payload.len(), split, &mut second_buf).unwrap();
+        assert_eq!(pkt, orig_snapshot);
+        assert_eq!(first.pkt_len, 40 + split);
+        assert_eq!(second.pkt_len, 40 + (payload.len() - split));
+        assert_eq!(&first_buf[40..first.pkt_len], &payload[..split]);
+        assert_eq!(&second_buf[40..second.pkt_len], &payload[split..]);
+        assert_eq!(
+            u16::from_be_bytes([first_buf[36], first_buf[37]]),
+            compute_tcp_checksum_ipv4(CLIENT4, SERVER4, &first_buf[20..first.pkt_len])
+        );
+        assert_eq!(
+            u16::from_be_bytes([second_buf[36], second_buf[37]]),
+            compute_tcp_checksum_ipv4(CLIENT4, SERVER4, &second_buf[20..second.pkt_len])
+        );
+
+        // 2. Verify clear_ecn clears IPv4 TOS ECN bits (0x03) and TCP SYN ECE|CWR (0xc0) with valid checksums.
+        let syn_tcp = tcp_segment(54321, 443, 5000, 0, 0x02 | 0xc0, 65535, &[], &[]);
+        let mut syn_pkt = ipv4_packet(CLIENT4, SERVER4, IPPROTO_TCP, 0x4000, 0, 64, &syn_tcp);
+        syn_pkt[1] = 0x02; // ECT(0)
+        let csum = compute_ipv4_header_checksum(&syn_pkt[..20]);
+        syn_pkt[10..12].copy_from_slice(&csum.to_be_bytes());
+        set_tcp4_checksum(&mut syn_pkt, 20, CLIENT4, SERVER4);
+        let syn_ip = parse_ip_packet(&syn_pkt).unwrap();
+        let pcfg = PacketConfig {
+            clear_ecn: 1,
+            ..Default::default()
+        };
+        let res = apply_l3_l4_mutations(&mut syn_pkt, syn_ip, &pcfg);
+        assert!(res.modified);
+        assert_eq!(syn_pkt[1] & 0x03, 0);
+        assert_eq!(syn_pkt[33] & 0xc0, 0);
+        assert_eq!(compute_ipv4_header_checksum(&syn_pkt[..20]), u16::from_be_bytes([syn_pkt[10], syn_pkt[11]]));
+        assert_eq!(
+            u16::from_be_bytes([syn_pkt[36], syn_pkt[37]]),
+            compute_tcp_checksum_ipv4(CLIENT4, SERVER4, &syn_pkt[20..])
+        );
     }
 }

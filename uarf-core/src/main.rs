@@ -26,15 +26,15 @@ use std::time::{Duration, Instant};
 use smallvec::SmallVec;
 use uarf_common::{
     sanitize_preserve_mark_mask, ConnMark, PacketConfig, DEFAULT_QUEUE_COUNT, DEFAULT_QUEUE_START,
-    DESYNC_MAX_PORTS,
+    DESYNC_MAX_PORTS, DESYNC_REORDER_SO_MARK,
 };
 
 use crate::cache::SessionTable;
 use crate::checksum::update_tcp_checksum_incremental;
 use crate::http_dfa::{fill_ua_replacement, looks_like_http_start, FlowVerdict, UaSpan};
 use crate::l3_desync::{
-    apply_l3_l4_mutations, build_desync_inject_packet, build_desync_reorder_second_half,
-    choose_desync_split_point, is_intranet_dst, truncate_desync_reorder_first_half, RawInjector,
+    apply_l3_l4_mutations, build_desync_inject_packet, build_desync_reorder_first_half,
+    build_desync_reorder_second_half, choose_desync_split_point, is_intranet_dst, RawInjector,
 };
 use crate::netlink::{retry_queue_busy, ConntrackDestroyListener, NfqSocket, MAX_PACKET_COPY};
 use crate::packet::{parse_ip_packet, parse_tcp_from_ip, udp_dst_port, TCP_RST};
@@ -269,6 +269,10 @@ fn parse_args() -> Config {
                 cfg.pkt_cfg.tcp_init_window = args[i + 1].parse().unwrap_or(0);
                 i += 2;
             }
+            "--clear-ecn" => {
+                cfg.pkt_cfg.clear_ecn = 1;
+                i += 1;
+            }
             "--block-quic" => {
                 cfg.pkt_cfg.block_quic = 1;
                 i += 1;
@@ -371,6 +375,11 @@ fn run_worker(
     let mut new_tmp = [0u8; 512];
     let mut inject_buf = [0u8; 128];
     let mut reorder_buf = if cfg.pkt_cfg.desync_reorder != 0 {
+        Vec::with_capacity(2048)
+    } else {
+        Vec::new()
+    };
+    let mut reorder_first_buf = if cfg.pkt_cfg.desync_reorder != 0 {
         Vec::with_capacity(2048)
     } else {
         Vec::new()
@@ -589,6 +598,7 @@ fn run_worker(
             }
 
             let mut did_reorder = false;
+            let mut drop_original = false;
             let mut desync_budget_remaining = false;
             if can_reorder {
                 if let Some(ref inj) = raw_injector {
@@ -599,31 +609,48 @@ fn run_worker(
                     if let Some(split_point) =
                         choose_desync_split_point(info.payload_len, min_split)
                     {
-                        if let Some(second) = build_desync_reorder_second_half(
-                            pkt,
-                            ip,
-                            info.tcp_offset,
-                            info.payload_offset,
-                            info.payload_len,
-                            split_point,
-                            &mut reorder_buf,
+                        if let (Some(second), Some(first)) = (
+                            build_desync_reorder_second_half(
+                                pkt,
+                                ip,
+                                info.tcp_offset,
+                                info.payload_offset,
+                                info.payload_len,
+                                split_point,
+                                &mut reorder_buf,
+                            ),
+                            build_desync_reorder_first_half(
+                                pkt,
+                                ip,
+                                info.tcp_offset,
+                                info.payload_offset,
+                                info.payload_len,
+                                split_point,
+                                &mut reorder_first_buf,
+                            ),
                         ) {
-                            match inj.send_packet_marked(
+                            // Inject BOTH split halves via raw socket and NF_DROP the original
+                            // skb instead of shrinking NFQA_PAYLOAD in-place. Shrinking a NATted
+                            // TCP packet inside NFQUEUE triggers ctnetlink_glue_seqadj /
+                            // nf_ct_seqadj_set kernel WARNINGs (Linux 6.x) and corrupts SEQ/ACK
+                            // translation when seqadj is active.
+                            match inj.send_packet_with_base_mark(
                                 &reorder_buf[..second.pkt_len],
                                 second.is_ipv6,
                                 second.dst_ip,
+                                DESYNC_REORDER_SO_MARK,
                                 preserved_mark,
                             ) {
-                                Ok(()) => {
-                                    if let Some(first_len) = truncate_desync_reorder_first_half(
-                                        pkt,
-                                        ip,
-                                        info.tcp_offset,
-                                        info.payload_offset,
-                                        info.payload_len,
-                                        split_point,
-                                    ) {
-                                        modified_len = Some(first_len);
+                                Ok(()) => match inj.send_packet_with_base_mark(
+                                    &reorder_first_buf[..first.pkt_len],
+                                    first.is_ipv6,
+                                    first.dst_ip,
+                                    DESYNC_REORDER_SO_MARK,
+                                    preserved_mark,
+                                ) {
+                                    Ok(()) => {
+                                        drop_original = true;
+                                        modified_len = None;
                                         stats.desync_reordered.fetch_add(1, Ordering::Relaxed);
                                         did_reorder = true;
                                         desync_budget_remaining =
@@ -636,7 +663,13 @@ fn run_worker(
                                                 )
                                             });
                                     }
-                                }
+                                    Err(e) if cfg.verbose => {
+                                        eprintln!(
+                                            "[uarf-core q={queue_num}] desync reorder first-half send failed: {e}"
+                                        );
+                                    }
+                                    Err(_) => {}
+                                },
                                 Err(e) if cfg.verbose => {
                                     eprintln!(
                                         "[uarf-core q={queue_num}] desync reorder send failed: {e}"
@@ -666,7 +699,7 @@ fn run_worker(
                 None => None,
             };
 
-            (false, desired_mark, modified_len)
+            (drop_original, desired_mark, modified_len)
         });
 
         if let Err(e) = res {

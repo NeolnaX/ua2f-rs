@@ -42,9 +42,11 @@ pub const DEFAULT_QUEUE_START: u16 = 10010;
 pub const DEFAULT_QUEUE_COUNT: u16 = 4;
 pub const MAX_UA_TEMPLATE_LEN: usize = 256;
 pub const DESYNC_MAX_PORTS: usize = 8;
+pub const DESYNC_REORDER_SO_MARK: u32 = 0x200ce;
 pub const DESYNC_INJECT_SO_MARK: u32 = 0x200cf;
 pub const UARF_RESERVED_MARK_MASK: u32 = 0x000f_ffff;
 pub const MIN_REWRITE_TTL: u8 = 10;
+pub const UARF_EBPF_ABI_VERSION: u32 = 2;
 
 /// Strips bits reserved by UARF's internal connmark and skb-mark protocol so an
 /// external policy-routing mask (such as `0xf000_0000` for dual-WAN routing)
@@ -78,6 +80,8 @@ pub struct PacketConfig {
     pub desync_ports_len: u8,
     pub is_ingress: u8,
     pub desync_ports: [u16; DESYNC_MAX_PORTS],
+    pub clear_ecn: u8,
+    pub _pad_ecn: [u8; 3],
 }
 
 impl PacketConfig {

@@ -79,6 +79,15 @@ jobs:
         run: |
           cargo run -p xtask -- build-ebpf --release
           file uarf-ebpf/target/bpfel-unknown-none/release/uarf-ebpf
+          if [ -f openwrt/uarf/files/uarf-ebpf ]; then
+            BUILT_SHA="$(sha256sum uarf-ebpf/target/bpfel-unknown-none/release/uarf-ebpf | awk '{print $1}')"
+            COMMITTED_SHA="$(sha256sum openwrt/uarf/files/uarf-ebpf | awk '{print $1}')"
+            echo "Built uarf-ebpf SHA256:     ${BUILT_SHA}"
+            echo "Committed uarf-ebpf SHA256: ${COMMITTED_SHA}"
+            if [ "$BUILT_SHA" != "$COMMITTED_SHA" ]; then
+              echo "::warning::Committed openwrt/uarf/files/uarf-ebpf differs from freshly built bytecode; update it before OpenWrt packaging."
+            fi
+          fi
 
       - name: Upload uarf-ebpf artifact
         uses: actions/upload-artifact@v7

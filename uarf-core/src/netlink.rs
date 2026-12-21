@@ -526,7 +526,7 @@ impl NfqSocket {
                     self.send_verdict(
                         pkt_id,
                         verdict,
-                        if drop_pkt { None } else { new_ct_mark },
+                        new_ct_mark,
                         if drop_pkt { None } else { mod_range },
                     )?;
                 }
