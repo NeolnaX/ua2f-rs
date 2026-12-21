@@ -650,5 +650,5 @@ fn try_uarf_tc_fastpath(ctx: &TcContext) -> Result<i32, i64> {
 
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo) -> ! {
-    unsafe { core::hint::unreachable_unchecked() }
+    loop {}
 }
